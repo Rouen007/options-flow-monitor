@@ -1,0 +1,7 @@
+PyQt6>=6.6.0
+pyobjc-framework-Cocoa>=10.0
+websockets>=13.0.0
+requests>=2.31.0
+pillow>=10.0.0
+pytesseract>=0.3.10
+google-genai>=2.0.0
