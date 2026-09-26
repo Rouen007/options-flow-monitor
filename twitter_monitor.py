@@ -10,13 +10,15 @@ from market_timer import is_market_monitoring_time
 OPENCLI_PATH = "/Users/rouen/.npm-global/bin/opencli"
 
 class TwitterFlowgodMonitor:
-    def __init__(self, gemini_api_key: str, on_tweet_callback: Callable[[Dict], None], on_status_callback: Optional[Callable[[str], None]] = None, check_interval_sec: int = 60, force_monitor: bool = False):
+    def __init__(self, gemini_api_key: str, on_tweet_callback: Callable[[Dict], None], on_status_callback: Optional[Callable[[str], None]] = None, check_interval_sec: int = 60, force_monitor: bool = False, enable_image_ocr: bool = True):
         self.analyzer = GeminiImageAnalyzer(gemini_api_key)
         self.on_tweet_callback = on_tweet_callback
         self.on_status_callback = on_status_callback
         self.check_interval_sec = check_interval_sec
         self.force_monitor = force_monitor
+        self.enable_image_ocr = enable_image_ocr
         self.is_running = False
+        self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.seen_tweet_ids = set()
 
@@ -30,11 +32,13 @@ class TwitterFlowgodMonitor:
         if self.is_running:
             return
         self.is_running = True
+        self._stop_event.clear()
         self._thread = threading.Thread(target=self._poll_loop, daemon=True)
         self._thread.start()
 
     def stop(self):
         self.is_running = False
+        self._stop_event.set()
 
     def _notify_status(self, msg: str):
         if self.on_status_callback:
@@ -65,28 +69,26 @@ class TwitterFlowgodMonitor:
             if not active and not first_run:
                 self._notify_status(f"💤 {desc} 休眠中...")
                 # 休眠 60 秒后再次检查
-                for _ in range(60):
-                    if not self.is_running:
-                        break
-                    time.sleep(1)
+                self._stop_event.wait(60)
                 continue
 
             tweets = self.fetch_recent_tweets()
+            initial_batch = first_run
+            first_run = False
             if tweets:
-                process_list = reversed(tweets[:10]) if first_run else reversed(tweets)
+                process_list = reversed(tweets[:10]) if initial_batch else reversed(tweets)
                 for tw in process_list:
                     tid = tw.get("id")
                     if not tid or tid in self.seen_tweet_ids:
                         continue
-                    self.seen_tweet_ids.add(tid)
 
                     text = tw.get("text", "")
                     media_urls = tw.get("media_urls", [])
 
                     ai_analysis = None
-                    if media_urls:
+                    if media_urls and self.enable_image_ocr:
                         ai_analysis = fetch_and_parse_image(media_urls[0])
-                        if self.analyzer.api_key and (not ai_analysis or not ai_analysis.get("expiration")):
+                        if self.enable_image_ocr and self.analyzer.api_key and (not ai_analysis or not all(ai_analysis.get(k) for k in ("ticker", "expiration", "premium"))):
                             self._notify_status("🤖 Gemini 视觉模型解析中...")
                             gemini_res = self.analyzer.analyze_image_url(media_urls[0], tweet_text=text)
                             if gemini_res and not gemini_res.get("error"):
@@ -102,13 +104,18 @@ class TwitterFlowgodMonitor:
                         "created_at": tw.get("created_at"),
                         "ai_analysis": ai_analysis
                     }
-                    self.on_tweet_callback(payload)
+                    if not self.is_running:
+                        break
+                    from parser import parse_order_info
+                    parsed = parse_order_info(content=text, ai_data=ai_analysis)
+                    if parsed:
+                        self.on_tweet_callback(payload)
+                        self.seen_tweet_ids.add(tid)
+                    elif not media_urls or not self.enable_image_ocr:
+                        self.seen_tweet_ids.add(tid)
                 
-                if first_run:
+                if initial_batch:
                     first_run = False
                     self._notify_status(f"🟢 {desc} 监控中")
 
-            for _ in range(self.check_interval_sec):
-                if not self.is_running:
-                    break
-                time.sleep(1)
+            self._stop_event.wait(self.check_interval_sec)

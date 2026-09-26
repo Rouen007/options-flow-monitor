@@ -12,13 +12,13 @@ def parse_chart_image(image_bytes: bytes, filename_hint: str = "") -> Dict:
     """
     try:
         img = Image.open(BytesIO(image_bytes))
-        ocr_text = pytesseract.image_to_string(img)
+        ocr_text = pytesseract.image_to_string(img, timeout=15)
     except Exception as e:
         return {"error": str(e)}
 
     ticker = ""
     strike = ""
-    direction = "CALL"
+    direction = "UNKNOWN"
     expiration = ""
     premium = ""
     avg_price = ""
@@ -64,11 +64,10 @@ def parse_chart_image(image_bytes: bytes, filename_hint: str = "") -> Dict:
         if m_t and m_t.group(1) not in ["CALL", "PUT", "EXP", "PREM", "OTM", "VOL", "ASK", "BID"]:
             ticker = m_t.group(1)
 
-    # 判断看涨还是看跌（默认根据绿色/红色或关键字）
-    if any(w in ocr_text for w in ["Put", "PUT", "看跌", "做空"]):
-        direction = "PUT"
-    else:
-        direction = "CALL"
+    if direction == "UNKNOWN":
+        types = set(re.findall(r'\b(CALL|PUT)S?\b', ocr_text.upper()))
+        if len(types) == 1:
+            direction = types.pop()
 
     # 3. 匹配权利金
     # 格式 A: "$1,061,554" => "$1.06M"

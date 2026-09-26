@@ -1,5 +1,6 @@
 import re
 import json
+from order_utils import clean_text, parse_premium_val
 from typing import Dict, Optional
 
 def parse_order_info(content: str = "", embeds: list = None, ai_data: dict = None) -> Optional[Dict]:
@@ -10,36 +11,37 @@ def parse_order_info(content: str = "", embeds: list = None, ai_data: dict = Non
     ticker = ""
     premium = ""
     expiration = ""
-    direction = "CALL"
+    direction = "UNKNOWN"
     details = ""
 
     # 1. 优先使用图像 OCR / Gemini AI 解析出来的图表关键要素
-    if ai_data and not ai_data.get("error"):
-        raw_tick = str(ai_data.get("ticker", "")).replace("$", "").upper().strip()
+    if isinstance(ai_data, dict) and not ai_data.get("error"):
+        raw_tick = clean_text(ai_data.get("ticker")).replace("$", "").upper().strip()
         if raw_tick and raw_tick != "OPTION" and raw_tick != "UNKNOWN":
             ticker = raw_tick
 
-        prem_raw = str(ai_data.get("premium", "")).strip()
+        prem_raw = clean_text(ai_data.get("premium")).strip()
         if prem_raw and prem_raw != "大单":
             premium = prem_raw
 
-        direction = str(ai_data.get("direction", "CALL")).upper().strip()
-        strike = str(ai_data.get("strike", "")).strip()
-        exp = str(ai_data.get("expiration", "")).strip()
-        avg = str(ai_data.get("avg_price", "")).strip()
+        direction = clean_text(ai_data.get("direction")).upper().strip()
+        strike = clean_text(ai_data.get("strike")).strip()
+        exp = clean_text(ai_data.get("expiration")).strip()
+        avg = clean_text(ai_data.get("avg_price")).strip()
         
         # 整理到期日/合约形态: 10/09/26 或 2026-10-09
         # 统一把 2026/2027 简化为 26/27，形如 06/17/27
         exp_clean = re.sub(r'20(\d{2})[-/](\d{1,2})[-/](\d{1,2})', r'\2/\3/\1', exp)
         exp_clean = re.sub(r'(\d{1,2})[-/](\d{1,2})[-/]20(\d{2})', r'\1/\2/\3', exp_clean)
-        cp_letter = 'C' if 'CALL' in direction else 'P'
+        direction = direction if direction in ('CALL', 'PUT') else 'UNKNOWN'
+        cp_letter = {'CALL': 'C', 'PUT': 'P'}.get(direction, '?')
         if exp_clean and strike:
             expiration = f"{exp_clean} {strike}{cp_letter}"
         elif exp_clean:
             expiration = f"{exp_clean} {cp_letter}"
 
         if avg:
-            details = f"均价 {avg}"
+            details = f"AVG {avg if avg.startswith(chr(36)) else chr(36) + avg}"
 
     # 2. 如果是 Discord AlphaAgent 格式
     if (not ticker or not expiration) and embeds:
@@ -80,7 +82,7 @@ def parse_order_info(content: str = "", embeds: list = None, ai_data: dict = Non
 
                     m_avg = re.search(r'(AVG\$?\d+(?:\.\d+)?)', line1)
                     if m_avg and not details:
-                        details = m_avg.group(1)
+                        details = re.sub(r"AVG\$?", "AVG $", m_avg.group(1))
 
     # 3. 兜底纯文本正则（推特正文，如 "$GFS - $534K Call buyer"）
     raw_text = (content or "") + " " + json.dumps(embeds or [], ensure_ascii=False)
@@ -98,25 +100,28 @@ def parse_order_info(content: str = "", embeds: list = None, ai_data: dict = Non
             if m_k:
                 premium = m_k.group(1).replace(" ", "").upper()
 
-    if any(w in raw_text.upper() for w in ["PUT", "卖出", "做空", "SHORT"]):
-        direction = "PUT"
+    if direction not in ('CALL', 'PUT'):
+        types = set(re.findall(r'\b(CALL|PUT)S?\b', raw_text.upper()))
+        direction = types.pop() if len(types) == 1 else 'UNKNOWN'
+
 
     if not expiration:
         m_month = re.search(r'for\s+([A-Za-z]+(?:\s+\d{4})?)', raw_text, re.IGNORECASE)
         if m_month:
             expiration = f"到期: {m_month.group(1)}"
         else:
-            expiration = "CALL" if direction == "CALL" else "PUT"
+            expiration = direction
 
     # 严格过滤：如果没有识别到真实股票代码或没有明确权利金金额，视为无用/噪音数据，直接丢弃
-    if not ticker or ticker in ["OPTION", "UNKNOWN", "大单提醒"]:
+    if not re.fullmatch(r"[A-Z]{1,5}(?:[.-][A-Z])?", ticker) or ticker in ["OPTION", "UNKNOWN", "NONE"]:
         return None
-    if not premium or premium in ["大额异动", "大单"]:
+    if parse_premium_val(premium) <= 0:
         return None
 
     return {
         "ticker": ticker,
         "premium": premium,
+        "premium_value": parse_premium_val(premium),
         "expiration": expiration,
         "direction": direction,
         "details": details

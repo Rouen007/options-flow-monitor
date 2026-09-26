@@ -3,13 +3,16 @@ import json
 import os
 import re
 import requests
-from datetime import datetime, timezone, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from order_utils import same_cross_source_order
+from datetime import datetime, timezone, timedelta, time as dt_time
+from zoneinfo import ZoneInfo
 from PyQt6.QtCore import Qt, QPoint, QRect, pyqtSignal, QObject, QTimer
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QScrollArea, QFrame, QPushButton, QLineEdit, QDialog, 
     QFormLayout, QGraphicsDropShadowEffect, QSlider, QCheckBox,
-    QSizeGrip
+    QSizeGrip, QGridLayout, QSizePolicy
 )
 from PyQt6.QtGui import QColor, QFont, QCursor
 
@@ -32,6 +35,7 @@ from parser import parse_order_info
 from market_timer import is_market_monitoring_time, get_market_status_text
 
 CONFIG_PATH = os.path.expanduser("~/.discord_order_monitor_config.json")
+NY_TZ = ZoneInfo("America/New_York")
 
 def load_config():
     if os.path.exists(CONFIG_PATH):
@@ -61,6 +65,7 @@ class Bridge(QObject):
     new_discord_message = pyqtSignal(dict)
     new_twitter_message = pyqtSignal(dict)
     status_update = pyqtSignal(str)
+    prepared_discord_message = pyqtSignal(dict)
 
 
 class SettingsDialog(QDialog):
@@ -231,22 +236,28 @@ class SettingsDialog(QDialog):
             "opacity": self.opacity_slider.value() / 100.0
         }
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if HAS_COCOA:
+            def _apply():
+                try:
+                    win_id = int(self.winId())
+                    ns_view = objc.objc_object(c_void_p=win_id)
+                    ns_window = ns_view.window()
+                    if ns_window:
+                        behavior = (
+                            NSWindowCollectionBehaviorCanJoinAllSpaces | 
+                            NSWindowCollectionBehaviorFullScreenAuxiliary
+                        )
+                        ns_window.setCollectionBehavior_(behavior)
+                        ns_window.setLevel_(NSScreenSaverWindowLevel + 1)
+                        ns_window.setHidesOnDeactivate_(False)
+                        ns_window.orderFrontRegardless()
+                except Exception:
+                    pass
+            QTimer.singleShot(50, _apply)
 
-def normalize_contract_key(s: str) -> str:
-    s = re.sub(r'\(.*?\)', '', s)
-    s = re.sub(r'(\d{2})[/.-](\d{2})(?:[/.-]\d{2,4})?', r'\1-\2', s)
-    return re.sub(r'[\s/\-]', '', s).upper()
 
-def parse_premium_val(p: str) -> float:
-    m = re.search(r'(\d+(?:\.\d+)?)\s*([KMBkmb])?', p)
-    if not m:
-        return 0.0
-    val = float(m.group(1))
-    unit = (m.group(2) or '').upper()
-    if unit == 'K': return val * 1000.0
-    if unit == 'M': return val * 1000000.0
-    if unit == 'B': return val * 1000000000.0
-    return val
 
 
 class AggregatedOrderCard(QFrame):
@@ -267,7 +278,9 @@ class AggregatedOrderCard(QFrame):
         is_call = "CALL" in direction
         self.badge_color = "#10B981" if is_call else "#F43F5E"  # Emerald vs Rose
         self.border_color = "rgba(16, 185, 129, 0.25)" if is_call else "rgba(244, 63, 94, 0.25)"
-        self.badge_text = "CALL" if is_call else "PUT"
+        self.badge_text = direction if direction in ("CALL", "PUT") else "未知"
+        if direction not in ("CALL", "PUT"):
+            self.badge_color = "#94A3B8"
         self.dir_bg = "rgba(16, 185, 129, 0.12)" if is_call else "rgba(244, 63, 94, 0.12)"
         
         self.setStyleSheet(f"""
@@ -324,6 +337,7 @@ class AggregatedOrderCard(QFrame):
 
         # 最新成交时间
         self.latest_time_lbl = QLabel("")
+        self.latest_time_lbl.setToolTip("最新成交时间 (美东 ET)")
         self.latest_time_lbl.setStyleSheet("color: #64748B; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
 
         self.header_layout.addWidget(self.collapse_btn)
@@ -348,10 +362,10 @@ class AggregatedOrderCard(QFrame):
         self.orders_container.setVisible(not self.is_collapsed)
         self.collapse_btn.setText("▶" if self.is_collapsed else "▼")
 
-    def get_latest_time(self) -> str:
+    def get_latest_time(self) -> float:
         if self.orders:
-            return self.orders[0].get("time_str", "")
-        return ""
+            return self.orders[0].get("timestamp", 0)
+        return 0
 
     def get_max_strike(self) -> float:
         strikes = []
@@ -366,37 +380,20 @@ class AggregatedOrderCard(QFrame):
         return max(strikes) if strikes else 0.0
 
     def add_order(self, order_item: dict) -> bool:
-        new_exp = order_item.get("expiration", "").strip()
-        new_prem = order_item.get("premium", "").strip()
-        new_key = normalize_contract_key(new_exp)
-        new_val = parse_premium_val(new_prem)
-
         for existing in self.orders:
-            exist_key = normalize_contract_key(existing.get("expiration", ""))
-            exist_val = parse_premium_val(existing.get("premium", ""))
-
-            if new_key and exist_key and new_key == exist_key:
-                val_diff = abs(new_val - exist_val) / max(new_val, exist_val) if max(new_val, exist_val) > 0 else 0
-                if val_diff <= 0.30 or not new_val or not exist_val:
-                    curr_src = existing.get("source_badge", "")
-                    new_src = order_item.get("source_badge", "")
-                    if new_src and new_src not in curr_src:
-                        existing["source_badge"] = f"{curr_src}+{new_src}"
-
-                    if "(10DTE)" in new_exp or len(new_exp) > len(existing.get("expiration", "")):
-                        existing["expiration"] = new_exp
-                    if order_item.get("details"):
-                        existing["details"] = order_item.get("details")
-                    if new_val > exist_val:
-                        existing["premium"] = new_prem
-                    existing["time_str"] = max(existing.get("time_str", ""), order_item.get("time_str", ""))
-
-                    self.orders.sort(key=lambda x: x.get("time_str", ""), reverse=True)
-                    self.refresh_display()
-                    return False
+            if same_cross_source_order(existing, order_item):
+                existing["source_badge"] += "+" + order_item["source_badge"]
+                if order_item.get("details"):
+                    existing["details"] = order_item["details"]
+                if order_item["timestamp"] > existing["timestamp"]:
+                    existing["time_str"] = order_item["time_str"]
+                    existing["timestamp"] = order_item["timestamp"]
+                self.orders.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+                self.refresh_display()
+                return False
 
         self.orders.insert(0, order_item)
-        self.orders.sort(key=lambda x: x.get("time_str", ""), reverse=True)
+        self.orders.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
         self.refresh_display()
         return True
 
@@ -406,6 +403,7 @@ class AggregatedOrderCard(QFrame):
 
         if self.orders:
             self.latest_time_lbl.setText(self.orders[0].get("time_str", ""))
+            self.latest_time_lbl.setToolTip("最新成交时间 (美东 ET)")
 
         while self.orders_rows_layout.count():
             child = self.orders_rows_layout.takeAt(0)
@@ -415,20 +413,22 @@ class AggregatedOrderCard(QFrame):
         display_orders = self.orders[:5]
         for idx, item in enumerate(display_orders):
             row_frame = QFrame()
+            row_frame.setObjectName("OrderRow")
             row_frame.setStyleSheet("""
-                QFrame {
+                QFrame#OrderRow {
                     background: rgba(255, 255, 255, 0.025);
                     border: 1px solid rgba(255, 255, 255, 0.035);
                     border-radius: 5px;
                 }
-                QFrame:hover {
+                QFrame#OrderRow:hover {
                     background: rgba(255, 255, 255, 0.055);
                     border: 1px solid rgba(255, 255, 255, 0.07);
                 }
             """)
-            r_layout = QHBoxLayout(row_frame)
+            r_layout = QGridLayout(row_frame)
             r_layout.setContentsMargins(4, 2, 4, 2)
-            r_layout.setSpacing(5)
+            r_layout.setHorizontalSpacing(6)
+            r_layout.setVerticalSpacing(3)
 
             # 来源胶囊
             src_tag = item.get("source_badge", "DC")
@@ -449,25 +449,34 @@ class AggregatedOrderCard(QFrame):
 
             # 到期日 / 行权价
             exp = item.get("expiration", "")
-            exp_lbl = QLabel(exp if exp else self.badge_text)
+            compact_exp = re.sub(r'\s*\((\d+)D(?:TE)?\)', r' · \1D', exp)
+            exp_lbl = QLabel(compact_exp if compact_exp else self.badge_text)
+            exp_lbl.setWordWrap(True)
+            exp_lbl.setMinimumWidth(0)
+            exp_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            exp_lbl.setToolTip(exp)
             exp_lbl.setStyleSheet("color: #E2E8F0; font-size: 11px; font-weight: 500; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
 
             # 均价 / 细节
-            details = item.get("details", "")
+            details = re.sub(r"(?:均价|AVG)\s*[:：]?\s*\$?\s*(\d+(?:\.\d+)?)", r"AVG $\1", item.get("details", ""), flags=re.I)
             det_lbl = QLabel(details)
+            det_lbl.setWordWrap(True)
+            det_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             det_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
 
-            # 时间 (仅时分秒)
+            # 时间 (仅时分秒，美东时间)
             time_sub = QLabel(item.get("time_str", "").split(" ")[-1])
             time_sub.setStyleSheet("color: #64748B; font-size: 10px; font-family: 'SF Mono', Menlo, monospace;")
+            time_sub.setToolTip(f"美东时间 (ET): {item.get('time_str', '')}")
 
-            r_layout.addWidget(src_lbl)
-            r_layout.addWidget(time_sub)
-            r_layout.addWidget(prem_lbl)
-            r_layout.addWidget(exp_lbl)
+            # Two compact lines keep amounts aligned and avoid horizontal overflow.
+            r_layout.addWidget(src_lbl, 0, 0, alignment=Qt.AlignmentFlag.AlignLeft)
+            r_layout.addWidget(time_sub, 0, 1, alignment=Qt.AlignmentFlag.AlignLeft)
+            r_layout.addWidget(prem_lbl, 0, 2, alignment=Qt.AlignmentFlag.AlignRight)
+            r_layout.addWidget(exp_lbl, 1, 0, 1, 2)
             if details:
-                r_layout.addWidget(det_lbl)
-            r_layout.addStretch()
+                r_layout.addWidget(det_lbl, 1, 2)
+            r_layout.setColumnStretch(1, 1)
 
             self.orders_rows_layout.addWidget(row_frame)
 
@@ -476,17 +485,36 @@ class AggregatedOrderCard(QFrame):
             more_lbl.setStyleSheet("color: #475569; font-size: 10px; margin-left: 6px; padding: 2px;")
             self.orders_rows_layout.addWidget(more_lbl)
 
+    def prune_before(self, cutoff: float):
+        self.orders = [o for o in self.orders if o.get("timestamp", 0) >= cutoff]
+        if self.orders:
+            self.orders.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+            self.refresh_display()
+        return not self.orders
+
 
 class FloatingWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.config = load_config()
+        self._compact = False
+        self._changing_geometry = False
+        self._settings_open = False
+        self._pinned = False
+        self._unread = 0
+        self._dragging = False
+        self._closing = False
+        self._workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="discord-images")
+        self._history_workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="discord-history")
+        self._pending_ids = set()
+        self._generation = 0
         self.drag_position = QPoint()
         self.dc_client = None
         self.twitter_client = None
 
         self.bridge = Bridge()
         self.bridge.new_discord_message.connect(self.handle_incoming_dc)
+        self.bridge.prepared_discord_message.connect(self.finish_dc_message)
         self.bridge.new_twitter_message.connect(self.handle_incoming_twitter)
         self.bridge.status_update.connect(self.update_status)
         
@@ -495,7 +523,21 @@ class FloatingWindow(QWidget):
         self.sort_mode = "time"
 
         self.init_ui()
-        self.load_session_messages()
+        self._expand_timer = QTimer(self)
+        self._expand_timer.setSingleShot(True)
+        self._expand_timer.setInterval(300)
+        self._expand_timer.timeout.connect(self._expand_if_hovered)
+        self._collapse_timer = QTimer(self)
+        self._collapse_timer.setSingleShot(True)
+        self._collapse_timer.setInterval(800)
+        self._collapse_timer.timeout.connect(self._collapse_if_outside)
+        # Inactive native macOS windows may miss Qt enter/leave events.
+        # Query only local cursor coordinates; never activates the window.
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setInterval(80)
+        self._hover_timer.timeout.connect(self.check_cursor_hover)
+        self._hover_timer.start()
+        QTimer.singleShot(0, self.collapse_panel)
         self.start_monitoring()
 
         self.market_check_timer = QTimer(self)
@@ -505,7 +547,8 @@ class FloatingWindow(QWidget):
     def init_ui(self):
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint | 
-            Qt.WindowType.WindowStaysOnTopHint
+            Qt.WindowType.WindowStaysOnTopHint |
+            Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         
@@ -515,7 +558,7 @@ class FloatingWindow(QWidget):
         self.setMaximumWidth(500)
         self.resize(init_w, init_h)
 
-        self.setWindowOpacity(self.config.get("opacity", 0.92))
+        self.setWindowOpacity(1.0)
 
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(10, 10, 10, 10)
@@ -524,7 +567,7 @@ class FloatingWindow(QWidget):
         self.card = QFrame(self)
         self.card.setStyleSheet("""
             QFrame#MainCard {
-                background-color: rgba(13, 16, 23, 0.94);
+                background-color: #0D1017;
                 border: 1px solid rgba(255, 255, 255, 0.10);
                 border-radius: 14px;
             }
@@ -550,7 +593,7 @@ class FloatingWindow(QWidget):
         self.status_dot = QLabel("●")
         self.status_dot.setStyleSheet("color: #10B981; font-size: 11px;")
 
-        self.title_lbl = QLabel("OPTIONS FLOW")
+        self.title_lbl = QLabel("FLOW")
         self.title_lbl.setStyleSheet("""
             color: #F8FAFC; 
             font-weight: 800; 
@@ -560,6 +603,8 @@ class FloatingWindow(QWidget):
         """)
 
         self.status_text = QLabel("初始化...")
+        self.status_text.setMinimumWidth(0)
+        self.status_text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.status_text.setStyleSheet("color: #64748B; font-size: 11px; font-family: -apple-system, BlinkMacSystemFont, sans-serif;")
 
         # 模式切换胶囊按钮
@@ -628,6 +673,13 @@ class FloatingWindow(QWidget):
         title_bar.addWidget(self.status_text)
         title_bar.addStretch()
         title_bar.addWidget(self.sort_btn)
+        self.pin_btn = QPushButton("◇")
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setFixedSize(22, 22)
+        self.pin_btn.setToolTip("固定展开")
+        self.pin_btn.setStyleSheet("QPushButton {color:#94A3B8;background:transparent;border:0;} QPushButton:checked {color:#FBBF24;}")
+        self.pin_btn.toggled.connect(self.set_pinned)
+        title_bar.addWidget(self.pin_btn)
         title_bar.addWidget(cfg_btn)
         title_bar.addWidget(close_btn)
 
@@ -636,6 +688,7 @@ class FloatingWindow(QWidget):
         # 滚动区域 (极细隐形滚动条)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet("""
             QScrollArea {
                 border: none;
@@ -686,6 +739,16 @@ class FloatingWindow(QWidget):
 
         card_layout.addLayout(bottom_bar)
         main_layout.addWidget(self.card)
+        self.edge_label = QLabel("F\nL\nO\nW\n·\n0", self)
+        self.edge_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.edge_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.edge_label.setStyleSheet("background:#151B28;color:#CBD5E1;border:1px solid #475569;border-radius:7px;font-size:10px;font-weight:700;")
+        self.edge_label.hide()
+        self.unread_dot = QLabel(self.edge_label)
+        self.unread_dot.setGeometry(18, 4, 7, 7)
+        self.unread_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.unread_dot.setStyleSheet("background:#FF453A;border:0;border-radius:3px;")
+        self.unread_dot.hide()
 
         screen = QApplication.primaryScreen()
         if screen:
@@ -694,46 +757,199 @@ class FloatingWindow(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if getattr(self, '_compact', False) or getattr(self, '_changing_geometry', False):
+            return
         self.config["width"] = self.width()
         self.config["height"] = self.height()
         save_config(self.config)
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(50, self.apply_macos_fullscreen_behavior)
+
+
+
+    def set_pinned(self, pinned):
+        self._pinned = pinned
+        self.pin_btn.setText("◆" if pinned else "◇")
+        if not pinned and not self.underMouse():
+            self._collapse_timer.start()
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        if not hasattr(self, '_expand_timer'):
+            return
+        self.check_cursor_hover()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if not hasattr(self, '_expand_timer'):
+            return
+        self.check_cursor_hover()
+
+    def cursor_inside_panel(self):
+        # Global logical coordinates include the transparent window margins.
+        return self.frameGeometry().contains(QCursor.pos())
+
+    def check_cursor_hover(self):
+        if self._closing or not self.isVisible() or self._changing_geometry:
+            return
+        if self._settings_open or self._dragging:
+            self._expand_timer.stop()
+            self._collapse_timer.stop()
+            return
+        if self.cursor_inside_panel():
+            self._collapse_timer.stop()
+            if self._compact and not self._expand_timer.isActive():
+                self._expand_timer.start()
+        else:
+            self._expand_timer.stop()
+            if not self._compact and not self._pinned and not self._collapse_timer.isActive():
+                self._collapse_timer.start()
+
+    def _expand_if_hovered(self):
+        if self.cursor_inside_panel() and not self._settings_open:
+            self.expand_panel()
+
+    def _collapse_if_outside(self):
+        if not self.cursor_inside_panel() and not self._dragging:
+            self.collapse_panel()
+
+    def update_edge_label(self):
+        self.edge_label.setText("F\nL\nO\nW\n·\n" + (str(self._unread) if self._unread < 100 else "99+"))
+        self.unread_dot.setVisible(self._unread > 0)
+
+    def collapse_panel(self):
+        if self._compact or self._pinned or self._settings_open or self._closing:
+            return
+        geo = self.screen().availableGeometry()
+        self._changing_geometry = True
+        self._compact = True
+        self.card.hide()
+        self.layout().setContentsMargins(0, 0, 0, 0)
+        self.setMinimumSize(0, 0)
+        self.setMaximumSize(28, 116)
+        self.resize(28, 116)
+        y = max(geo.top(), min(self.y(), geo.bottom() - 115))
+        self.move(geo.right() - 27, y)
+        self.edge_label.setGeometry(0, 0, 28, 116)
+        self.update_edge_label()
+        self.edge_label.show()
+        self._changing_geometry = False
+        self._expand_timer.stop()
+        self._collapse_timer.stop()
+
+    def expand_panel(self):
+        if not self._compact or self._dragging or self._closing:
+            return
+        geo = self.screen().availableGeometry()
+        self._changing_geometry = True
+        self.edge_label.hide()
+        self.setMaximumSize(500, 16777215)
+        self.setMinimumSize(300, 0)
+        self.layout().setContentsMargins(10, 10, 10, 10)
+        self.card.show()
+        width = max(300, min(500, self.config.get('width', 345)))
+        height = min(geo.height(), self.config.get('height', 580))
+        self.resize(width, height)
+        self.move(geo.right() - width + 1, max(geo.top(), min(self.y(), geo.bottom() - height + 1)))
+        self._compact = False
+        self._unread = 0
+        self.update_edge_label()
+        self._changing_geometry = False
+        self._expand_timer.stop()
+        self._collapse_timer.stop()
+
+
+
     def check_market_status(self):
         self.market_lbl.setText(get_market_status_text())
-        only_market = self.config.get("only_market_hours", True)
-        if self.twitter_client:
-            self.twitter_client.update_force_monitor(not only_market)
+        self.prune_retained_orders()
+        active = self.monitoring_allowed()
+        if active != getattr(self, '_monitor_active', None):
+            self.start_monitoring()
 
-    def apply_macos_fullscreen_behavior(self):
+    def monitoring_allowed(self):
+        return not self._closing and is_market_monitoring_time(
+            not self.config.get('only_market_hours', True))[0]
+
+    def retention_cutoff(self):
+        now = datetime.now(NY_TZ)
+        active = is_market_monitoring_time(
+            not self.config.get('only_market_hours', True))[0]
+        session_date = now.date()
+        if now.time() < dt_time(9, 25):
+            session_date -= timedelta(days=1)
+            while session_date.weekday() >= 5:
+                session_date -= timedelta(days=1)
+        previous = session_date - timedelta(days=1)
+        while previous.weekday() >= 5:
+            previous -= timedelta(days=1)
+        keep_from = previous if active else session_date
+        return datetime.combine(keep_from, dt_time.min, tzinfo=NY_TZ).timestamp()
+
+    def prune_retained_orders(self):
+        cutoff = self.retention_cutoff()
+        empty = [key for key, card in self.cards_map.items() if card.prune_before(cutoff)]
+        for key in empty:
+            card = self.cards_map.pop(key)
+            self.orders_layout.removeWidget(card)
+            card.deleteLater()
+        self.re_sort_cards()
+
+    def apply_macos_fullscreen_behavior(self, target_widget=None):
         if not HAS_COCOA:
             return
         try:
-            win_id = int(self.winId())
+            target = target_widget or self
+            win_id = int(target.winId())
             ns_view = objc.objc_object(c_void_p=win_id)
             ns_window = ns_view.window()
             if ns_window:
+                # CanJoinAllSpaces + FullScreenAuxiliary allows the window to float over full-screen apps in all Spaces.
                 behavior = (
                     NSWindowCollectionBehaviorCanJoinAllSpaces | 
-                    NSWindowCollectionBehaviorFullScreenAuxiliary |
-                    NSWindowCollectionBehaviorMoveToActiveSpace
+                    NSWindowCollectionBehaviorFullScreenAuxiliary
                 )
                 ns_window.setCollectionBehavior_(behavior)
-                ns_window.setLevel_(NSScreenSaverWindowLevel)
+                if hasattr(ns_window, 'setFloatingPanel_'):
+                    ns_window.setFloatingPanel_(True)
+                # Layer 27 (NSStatusWindowLevel + 2) is the exact overlay layer used by Doubao and macOS status panels
+                level = (NSStatusWindowLevel + 4) if target_widget else (NSStatusWindowLevel + 2)
+                ns_window.setLevel_(level)
+                ns_window.setHidesOnDeactivate_(False)
                 ns_window.orderFrontRegardless()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[OptionsFlowMonitor] Failed to apply macOS fullscreen behavior: {e}", file=sys.stderr)
+
+
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._expand_timer.stop()
             self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             event.accept()
 
     def mouseMoveEvent(self, event):
         if event.buttons() == Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self.drag_position)
+            pos = event.globalPosition().toPoint() - self.drag_position
+            if self._compact:
+                geo = self.screen().availableGeometry()
+                pos.setX(geo.right() - self.width() + 1)
+                pos.setY(max(geo.top(), min(pos.y(), geo.bottom() - self.height() + 1)))
+            self.move(pos)
             event.accept()
 
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+        if self._compact and self.underMouse():
+            self._expand_timer.start()
+        super().mouseReleaseEvent(event)
+
     def show_settings(self):
+        self._settings_open = True
+        self._collapse_timer.stop()
         dialog = SettingsDialog(self, self.config)
         if dialog.exec():
             new_cfg = dialog.get_data()
@@ -741,13 +957,24 @@ class FloatingWindow(QWidget):
             save_config(self.config)
             self.setWindowOpacity(self.config.get("opacity", 0.92))
             if self.twitter_client:
+                self.twitter_client.enable_image_ocr = self.config.get("enable_image_ocr", True)
                 self.twitter_client.update_key(self.config.get("gemini_api_key", ""))
                 self.twitter_client.update_force_monitor(not self.config.get("only_market_hours", True))
             self.start_monitoring()
+        self._settings_open = False
+        if not self._pinned and not self.underMouse():
+            self._collapse_timer.start()
 
-    def load_session_messages(self):
-        token = self.config.get("token")
-        raw_channels = self.config.get("channel_id", "")
+    def load_session_messages(self, startup=False):
+        # A single explicit history read is allowed at launch (or when the
+        # monitoring window opens).  It is not a background refresh loop.
+        if not startup and not self.monitoring_allowed():
+            return
+        self._history_workers.submit(self._fetch_session_messages, dict(self.config), self._generation)
+
+    def _fetch_session_messages(self, config, generation):
+        token = config.get("token")
+        raw_channels = config.get("channel_id", "")
         if not token or not raw_channels:
             return
 
@@ -755,6 +982,8 @@ class FloatingWindow(QWidget):
         all_msgs = []
 
         for cid in channels:
+            if self._closing or generation != self._generation:
+                return
             try:
                 r = requests.get(
                     f"https://discord.com/api/v9/channels/{cid}/messages?limit=50",
@@ -772,39 +1001,49 @@ class FloatingWindow(QWidget):
 
         all_msgs.sort(key=lambda m: m.get("timestamp", ""))
         for msg in all_msgs:
-            self.add_dc_card(msg)
-
-        self.re_sort_cards()
+            if self._closing:
+                break
+            msg['_generation'] = generation
+            msg['_history_load'] = True
+            try:
+                if msg.get('timestamp') and datetime.fromisoformat(msg['timestamp'].replace('Z', '+00:00')).timestamp() < self.retention_cutoff():
+                    continue
+            except (TypeError, ValueError):
+                pass
+            self.bridge.new_discord_message.emit(msg)
 
     def start_monitoring(self):
         token = self.config.get("token", "")
         channel_id = self.config.get("channel_id", "")
+        self._generation += 1
+        if self.dc_client:
+            self.dc_client.stop()
+            self.dc_client = None
+        if self.twitter_client:
+            self.twitter_client.stop()
+            self.twitter_client = None
+        self._monitor_active = self.monitoring_allowed()
+        if not self._monitor_active:
+            self.load_session_messages(startup=True)
+            self.update_status('💤 非监控时段 · 已暂停')
+            return
         if token and channel_id:
-            if self.dc_client:
-                self.dc_client.stop()
             channels = [c.strip() for c in channel_id.replace(",", " ").split() if c.strip()]
             self.dc_client = DiscordGatewayClient(
                 token=token,
                 target_channel_ids=channels,
-                on_message_callback=lambda msg: self.bridge.new_discord_message.emit(msg),
+                on_message_callback=lambda msg, generation=self._generation: self.bridge.new_discord_message.emit(dict(msg, _generation=generation)),
                 on_status_callback=lambda st: self.bridge.status_update.emit(st)
             )
             self.dc_client.start()
 
-        if not self.twitter_client:
-            gemini_key = self.config.get("gemini_api_key", "")
-            only_market = self.config.get("only_market_hours", True)
-            self.twitter_client = TwitterFlowgodMonitor(
-                gemini_api_key=gemini_key,
-                on_tweet_callback=lambda tw: self.bridge.new_twitter_message.emit(tw),
-                on_status_callback=lambda st: self.bridge.status_update.emit(st),
-                check_interval_sec=60,
-                force_monitor=not only_market
-            )
-            self.twitter_client.start()
+        self.load_session_messages(startup=True)
 
     def update_status(self, text: str):
+        if not self.monitoring_allowed():
+            text = '💤 非监控时段 · 已暂停'
         self.status_text.setText(text)
+        self.status_text.setToolTip(text)
         if "🟢" in text or "已连接" in text or "实时监控中" in text or "交易进行中" in text:
             self.status_dot.setStyleSheet("color: #10B981; font-size: 11px;")
         elif "🟡" in text or "重连" in text or "Gemini" in text or "准备" in text:
@@ -861,14 +1100,16 @@ class FloatingWindow(QWidget):
         for card in cards:
             self.orders_layout.removeWidget(card)
         for card in cards:
-            self.orders_layout.addWidget(card)
+            self.orders_layout.insertWidget(self.orders_layout.count() - 1, card)
 
-    def push_aggregated_order(self, parsed: dict, time_str: str, author: str, source_badge: str):
+    def push_aggregated_order(self, parsed: dict, time_str: str, author: str, source_badge: str, timestamp=None):
         ticker = parsed.get("ticker", "UNKNOWN")
         direction = parsed.get("direction", "CALL")
         key = (ticker, direction)
 
         order_item = {
+            "timestamp": timestamp if timestamp is not None else datetime.now(NY_TZ).timestamp(),
+            "timestamp_known": timestamp is not None,
             "time_str": time_str,
             "premium": parsed.get("premium", ""),
             "expiration": parsed.get("expiration", ""),
@@ -888,39 +1129,57 @@ class FloatingWindow(QWidget):
         self.re_sort_cards()
 
     def add_dc_card(self, data: dict):
-        msg_id = data.get("id")
-        if msg_id and msg_id in self.seen_message_ids:
+        msg_id = ('DC', data.get('id'))
+        if (not self.monitoring_allowed() and not data.get('_history_load')) or data.get('_generation', self._generation) != self._generation:
             return
-        if msg_id:
-            self.seen_message_ids.add(msg_id)
+        if msg_id in self.seen_message_ids or msg_id in self._pending_ids:
+            return
+        self._pending_ids.add(msg_id)
+        self._workers.submit(self._prepare_dc_message, dict(data), dict(self.config), self._generation)
 
+    def _prepare_dc_message(self, data, config, generation):
+        try:
+            if self._closing or generation != self._generation:
+                return
+            attachments = data.get('attachments') or []
+            if config.get('enable_image_ocr', True) and not data.get('embeds') and attachments:
+                from ocr_engine import fetch_and_parse_image
+                att = attachments[0]
+                if att.get('url'):
+                    data['_ai_data'] = fetch_and_parse_image(att['url'], filename_hint=att.get('filename', ''))
+        except Exception as exc:
+            data['_ai_data'] = {'error': type(exc).__name__}
+        data['_generation'] = generation
+        if not self._closing:
+            self.bridge.prepared_discord_message.emit(data)
+
+    def finish_dc_message(self, data: dict):
+        msg_id = ('DC', data.get('id'))
+        self._pending_ids.discard(msg_id)
+        if (not self.monitoring_allowed() and not data.get('_history_load')) or data.get('_generation') != self._generation:
+            return
         content = data.get("content", "")
         author = data.get("author", {}).get("username", "Bot")
         embeds = data.get("embeds", [])
         ts_raw = data.get("timestamp")
+        timestamp = None
 
         if ts_raw:
             try:
                 dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-                time_str = dt.astimezone().strftime("%m-%d %H:%M:%S")
+                timestamp = dt.timestamp()
+                time_str = dt.astimezone(NY_TZ).strftime("%m-%d %H:%M:%S")
             except Exception:
-                time_str = datetime.now().strftime("%m-%d %H:%M:%S")
+                time_str = datetime.now(NY_TZ).strftime("%m-%d %H:%M:%S")
         else:
-            time_str = datetime.now().strftime("%m-%d %H:%M:%S")
+            time_str = datetime.now(NY_TZ).strftime("%m-%d %H:%M:%S")
 
-        ai_data = None
-        attachments = data.get("attachments", [])
-        if self.config.get("enable_image_ocr", True) and not embeds and attachments:
-            from ocr_engine import fetch_and_parse_image
-            att_url = attachments[0].get("url")
-            att_fn = attachments[0].get("filename", "")
-            if att_url:
-                ai_data = fetch_and_parse_image(att_url, filename_hint=att_fn)
-
+        ai_data = data.get('_ai_data') if self.config.get('enable_image_ocr', True) else None
         parsed = parse_order_info(content=content, embeds=embeds, ai_data=ai_data)
         if not parsed:
             return
 
+        self.seen_message_ids.add(msg_id)
         filter_kw = self.config.get("filter_keyword", "").strip()
         if filter_kw:
             kws = [k.strip() for k in re.split(r"[,，| ]+", filter_kw) if k.strip()]
@@ -928,13 +1187,17 @@ class FloatingWindow(QWidget):
             if not any(kw.lower() in full_search.lower() for kw in kws):
                 return
 
-        self.push_aggregated_order(parsed, time_str, author, source_badge="DC")
+        if self._compact and not data.get('_history_load'):
+            self._unread += 1
+            self.update_edge_label()
+        self.push_aggregated_order(parsed, time_str, author, source_badge="DC", timestamp=timestamp)
+        self.prune_retained_orders()
 
     def handle_incoming_dc(self, data: dict):
         self.add_dc_card(data)
 
     def handle_incoming_twitter(self, data: dict):
-        tid = data.get("tweet_id")
+        tid = ("X", data.get("tweet_id"))
         if tid and tid in self.seen_message_ids:
             return
         if tid:
@@ -945,15 +1208,20 @@ class FloatingWindow(QWidget):
         ai = data.get("ai_analysis") if self.config.get("enable_image_ocr", True) else None
 
         raw_tw_time = data.get("created_at", "")
+        timestamp = None
         if raw_tw_time:
             try:
                 from email.utils import parsedate_to_datetime
-                dt = parsedate_to_datetime(raw_tw_time)
-                time_str = dt.astimezone().strftime("%m-%d %H:%M:%S")
+                try:
+                    dt = datetime.fromisoformat(raw_tw_time.replace("Z", "+00:00"))
+                except ValueError:
+                    dt = parsedate_to_datetime(raw_tw_time)
+                timestamp = dt.timestamp()
+                time_str = dt.astimezone(NY_TZ).strftime("%m-%d %H:%M:%S")
             except Exception:
-                time_str = datetime.now().strftime("%m-%d %H:%M:%S")
+                time_str = datetime.now(NY_TZ).strftime("%m-%d %H:%M:%S")
         else:
-            time_str = datetime.now().strftime("%m-%d %H:%M:%S")
+            time_str = datetime.now(NY_TZ).strftime("%m-%d %H:%M:%S")
 
         parsed = parse_order_info(content=text, ai_data=ai)
         if not parsed:
@@ -966,16 +1234,34 @@ class FloatingWindow(QWidget):
             if not any(kw.lower() in full_search.lower() for kw in kws):
                 return
 
-        self.push_aggregated_order(parsed, time_str, author, source_badge="X")
+        self.push_aggregated_order(parsed, time_str, author, source_badge="X", timestamp=timestamp)
+        self.prune_retained_orders()
+
+    def closeEvent(self, event):
+        self._closing = True
+        if self.dc_client:
+            self.dc_client.stop()
+        if self.twitter_client:
+            self.twitter_client.stop()
+        self._workers.shutdown(wait=False, cancel_futures=True)
+        self._history_workers.shutdown(wait=False, cancel_futures=True)
+        super().closeEvent(event)
 
 
 def main():
+    if HAS_COCOA:
+        try:
+            from AppKit import NSApplication, NSApplicationActivationPolicyAccessory
+            NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
+        except Exception:
+            pass
     app = QApplication(sys.argv)
     app.setApplicationName("全景期权大单监控")
     window = FloatingWindow()
     window.show()
     QTimer.singleShot(100, window.apply_macos_fullscreen_behavior)
     sys.exit(app.exec())
+
 
 if __name__ == "__main__":
     main()

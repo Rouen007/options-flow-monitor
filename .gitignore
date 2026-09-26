@@ -24,3 +24,8 @@ ENV/
 # Temporary files & logs
 *.log
 /tmp/
+
+# App build artifacts
+build/
+dist/
+*.spec

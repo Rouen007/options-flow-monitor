@@ -1,0 +1,55 @@
+期权大单监控 — Mac 安装与配置说明
+
+一、安装
+解压 ZIP，将“期权大单监控.app”拖到“应用程序”并双击打开。
+本版是 Intel x86_64，Apple 芯片 Mac 如提示安装 Rosetta，请按系统提示安装。
+Python、Qt、OCR 引擎及英文模型已经内置，无需另装开发环境。
+应用未经过 Apple 公证。如被系统阻止，确认来源可信后，按系统“隐私与安全性”中的允许打开入口操作；不需要关闭系统安全功能。
+
+二、打开设置
+点击浮窗右上角齿轮。必须填写 Discord Token 和 Discord 频道 ID；其他项可保留默认值。填写完成后点击“保存生效”。
+
+三、Discord Token（必填）
+当前版本使用自己的 Discord 用户登录 Token，不是账号密码、用户 ID、服务器 ID、Webhook URL，也不是开发者后台生成的 Bot Token；当前程序没有适配 Bot 登录。
+Token 是登录凭据，只在你自己的电脑上查看和填写，不要发给发送者、群友或任何网站，也不要截图公开。
+
+在自己的 Chrome 网页登录状态中查看：
+1. 使用 Chrome 打开 https://discord.com/app ，登录你自己的 Discord 账号，进入你有权限查看的目标文字频道。
+2. 按 Command + Option + I 打开开发者工具，切换到 Network（网络）页，再选择 Fetch/XHR。
+3. 保持开发者工具打开，重新加载页面或切换文字频道。过滤框输入 messages，找到类似 /api/v9/channels/…/messages 或 /api/v10/channels/…/messages 的请求。
+4. 点开该请求，进入 Headers（标头），找到 Request Headers（请求标头）下的 authorization 字段。
+5. 只复制该字段的值，粘贴到应用的 Discord Token 输入框。不要复制“authorization:”字段名，不加引号、不加 Bot 或 Bearer 前缀，不要复制整段请求或整个 Cookie。
+6. 如果未看到字段，确认选择的是 discord.com 的消息请求，而不是图片 CDN、OPTIONS 预检请求或 Response Headers。页面登录失效时先重新登录再查看。
+
+不要在 Console 粘贴网上的“提取 Token”脚本，不要把凭据粘贴到聊天框。Token 失效后，需要在设置里更新。
+注意：Discord 官方禁止使用普通用户账号进行 self-bot 自动化，可能导致账号终止。当前版本采用用户 Token 连接，不属于官方 Bot/OAuth 登录流程。请在了解这一限制后自行决定是否使用。
+官方说明：https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots
+
+四、Discord 频道 ID（必填）
+方式 A：在 Discord 用户设置 → 高级（Advanced）中启用开发者模式（Developer Mode）；右键左侧的目标文字频道，选择“复制频道 ID / Copy Channel ID”。
+将复制的纯数字粘贴到设置的“Discord 频道 ID”中，不填 #频道名称、服务器 ID 或完整链接。
+多个频道用英文逗号隔开，例如：111111111111111111,222222222222222222（示例数字不可直接使用）。
+方式 B：打开目标频道，网址一般为 https://discord.com/channels/服务器ID/频道ID ，取频道ID部分；若是消息链接，末尾还会有消息ID，不要复制消息ID。
+你登录的账号必须已加入相应服务器，并拥有这些频道的查看权限。
+官方说明：https://support.discord.com/hc/en-us/articles/206346498-Where-can-I-find-my-User-Server-Message-ID
+
+五、其他设置
+• Gemini API Key：留空即可。当前分享版已停用 Twitter 自动轮询；Discord 附件使用本地 OCR，目前不会因为填写此项而启用 Discord Gemini 识别。
+• 标的过滤：留空显示所有识别结果；例如 NVDA, MU, TSLA。当前实现为关键词匹配，不是严格的股票代码白名单。
+• 仅交易时段监控：建议勾选。周一至周五美东 09:25–16:15 开启，其余时间不连接、不重连、不拉历史。时间自动适配美东夏令时；尚未处理节假日和提前收市日历。取消勾选会允许 Discord 全天连接。
+• 图片智能解析：开启后识别 Discord 图片附件，使用本地 OCR；关闭可减少处理开销。某些图片格式可能无法识别。
+• 透明度：数值越高越不透明；背景干扰阅读时建议设到 90%–100%。
+• 大小及排序：拖动右下角缩放；顶部按钮切换时间/行权价排序，卡片箭头可折叠。
+
+六、首次检查和常见问题
+• 非交易时段显示“已暂停”是正常现象，默认不会验证连接，也不会加载历史。等到监控时段再看连接状态。
+• 监控时段显示鉴权失败：核对 Token 的复制方式；不要拿 Bot Token 替代用户 Token。
+• 已连接但没有卡片：核对频道 ID 和查看权限；先清空标的过滤。程序仅显示能提取标的和有效金额的期权订单，不会展示全部聊天消息。
+• 反复断开：可能是网络或鉴权问题；不要反复分享 Token 求助。提供隐去敏感信息的报错和系统版本即可。
+• 没有 Twitter 更新：本分享版已停用自动轮询，属预期行为。
+• 软件只在开启且电脑未休眠时监控；断线会尝试恢复会话，会话彻底失效时不能保证补齐缺失消息。
+
+七、配置与隐私
+配置文件保存在 ~/.discord_order_monitor_config.json，包含自己的凭据，请勿转发。
+本 ZIP 不携带发送者的账号配置；只需分享 ZIP，不需要另附配置文件。
+这份应用在发送者的 Mac 上完成离线启动和 OCR 检查，未覆盖全部 macOS 版本。

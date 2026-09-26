@@ -1,6 +1,8 @@
 import json
 import asyncio
 import threading
+import random
+from contextlib import suppress
 from typing import Callable, Optional, List, Union
 import websockets
 
@@ -23,6 +25,10 @@ class DiscordGatewayClient:
 
         self.on_message_callback = on_message_callback
         self.on_status_callback = on_status_callback
+        self.session_id = None
+        self.seq = None
+        self.resume_url = None
+        self._main_task = None
         self.is_running = False
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -41,27 +47,37 @@ class DiscordGatewayClient:
     def stop(self):
         self.is_running = False
         if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
+            with suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(self._cancel_main)
+
+    def _cancel_main(self):
+        if self._main_task:
+            self._main_task.cancel()
 
     def _run_loop(self):
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         try:
-            self._loop.run_until_complete(self._connect_gateway())
+            self._main_task = self._loop.create_task(self._connect_gateway())
+            self._loop.run_until_complete(self._main_task)
+        except asyncio.CancelledError:
+            pass
         except Exception as e:
-            self._notify_status(f"连接终止: {e}")
+            self._notify_status(f"连接终止: {type(e).__name__}")
         finally:
+            self.is_running = False
+            self._loop.run_until_complete(self._loop.shutdown_asyncgens())
             self._loop.close()
 
     async def _connect_gateway(self):
         while self.is_running:
             self._notify_status("正在连接 Discord Gateway...")
             try:
-                async with websockets.connect(self.GATEWAY_URL, ping_interval=None) as ws:
-                    seq = None
+                url = (self.resume_url.rstrip("/") + "/?v=9&encoding=json") if self.session_id and self.resume_url else self.GATEWAY_URL
+                async with websockets.connect(url, ping_interval=None, open_timeout=15, close_timeout=3) as ws:
                     heartbeat_task = None
                     try:
-                        hello_raw = await ws.recv()
+                        hello_raw = await asyncio.wait_for(ws.recv(), timeout=15)
                         hello = json.loads(hello_raw)
                         if hello.get("op") != 10:
                             self._notify_status("接收握手失败，重新尝试")
@@ -92,19 +108,32 @@ class DiscordGatewayClient:
                                 }
                             }
                         }
+                        if self.session_id and self.seq is not None:
+                            identify_payload = {"op": 6, "d": {"token": self.token, "session_id": self.session_id, "seq": self.seq}}
                         await ws.send(json.dumps(identify_payload))
+                        acknowledged = True
+
+
+                        async def send_heartbeat():
+                            nonlocal acknowledged
+                            acknowledged = False
+                            await ws.send(json.dumps({"op": 1, "d": self.seq}))
 
                         async def heartbeat_loop():
-                            nonlocal seq
+                            await asyncio.sleep(heartbeat_interval * random.random())
                             while self.is_running:
-                                await asyncio.sleep(heartbeat_interval)
+                                if not acknowledged:
+                                    self._notify_status("🟡 心跳未确认，恢复连接中...")
+                                    await ws.close(code=4000)
+                                    return
                                 try:
-                                    await ws.send(json.dumps({"op": 1, "d": seq}))
+                                    await send_heartbeat()
                                 except Exception:
-                                    break
+                                    await ws.close(code=4000)
+                                    return
+                                await asyncio.sleep(heartbeat_interval)
 
                         heartbeat_task = asyncio.create_task(heartbeat_loop())
-                        self._notify_status("🟢 已连接，实时监控中...")
 
                         while self.is_running:
                             raw_msg = await ws.recv()
@@ -114,9 +143,19 @@ class DiscordGatewayClient:
                             t = msg.get("t")
 
                             if s is not None:
-                                seq = s
+                                self.seq = s
 
-                            if op == 0 and t == "MESSAGE_CREATE":
+                            if op == 11:
+                                acknowledged = True
+                            elif op == 1:
+                                await send_heartbeat()
+                            elif op == 0 and t == "READY":
+                                self.session_id = msg["d"]["session_id"]
+                                self.resume_url = msg["d"].get("resume_gateway_url")
+                                self._notify_status("🟢 已连接，实时监控中...")
+                            elif op == 0 and t == "RESUMED":
+                                self._notify_status("🟢 会话已恢复，实时监控中...")
+                            elif op == 0 and t == "MESSAGE_CREATE":
                                 data = msg.get("d", {})
                                 channel_id = str(data.get("channel_id", ""))
                                 # 如果未指定频道，或者在目标频道集合中
@@ -125,12 +164,27 @@ class DiscordGatewayClient:
 
                             elif op in (7, 9):
                                 self._notify_status("🟡 收到重新鉴权信号，重连中...")
+                                if op == 9:
+                                    if not msg.get("d"):
+                                        self.session_id = self.seq = self.resume_url = None
+                                        self._notify_status("🟡 会话失效，断线期间消息可能缺失")
+                                    await asyncio.sleep(random.uniform(1, 5))
                                 break
 
                     finally:
                         if heartbeat_task:
                             heartbeat_task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await heartbeat_task
 
             except Exception as e:
+                code = getattr(getattr(e, 'rcvd', None), 'code', None)
+                if code == 4004:
+                    self._notify_status("🔴 Discord 鉴权失败，请更新 Token")
+                    self.is_running = False
+                    return
+                if code in (4007, 4009):
+                    self.session_id = self.seq = self.resume_url = None
+                    self._notify_status("🟡 会话失效，断线期间消息可能缺失")
                 self._notify_status(f"🔴 断开 ({type(e).__name__})，5秒后重试...")
                 await asyncio.sleep(5)
