@@ -245,5 +245,107 @@ class UiTests(unittest.TestCase):
         self.assertIn(('NVDA','CALL'),window.cards_map)
         window.close()
 
+    def test_toast_popup_lifecycle_and_click_expand(self):
+        from ui_window import FloatingWindow, ToastPopup
+        defaults = {'token': '', 'channel_id': '', 'opacity': 0.9, 'enable_image_ocr': False}
+        with patch('ui_window.load_config', return_value=defaults), patch('ui_window.save_config'), patch.object(FloatingWindow, 'start_monitoring'), patch.object(FloatingWindow, 'load_session_messages'):
+            window = FloatingWindow()
+            window.collapse_panel()
+            self.assertTrue(window._compact)
+
+            parsed = {'ticker': 'NVDA', 'direction': 'CALL', 'premium': '$1.2M', 'expiration': '26-10-18', 'details': '$145 CALL'}
+            window.show_toast_popup(parsed, '09-26 13:50:00', 'DC')
+            self.assertIsNotNone(window._active_toast)
+            self.assertTrue(window._active_toast.isVisible())
+
+            # Clicking toast expands panel and closes toast
+            from PyQt6.QtGui import QMouseEvent
+            from PyQt6.QtCore import Qt, QPointF
+            event = QMouseEvent(QMouseEvent.Type.MouseButtonPress, QPointF(10, 10), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+            window._active_toast.mousePressEvent(event)
+            self.assertFalse(window._compact)
+            window.close()
+
+    def test_twitter_integration_and_toast(self):
+        from ui_window import FloatingWindow
+        defaults = {'token': '', 'channel_id': '', 'opacity': 0.9, 'enable_image_ocr': False, 'enable_twitter': True, 'only_market_hours': False}
+        with patch('ui_window.load_config', return_value=defaults), patch('ui_window.save_config'), patch('ui_window.is_market_monitoring_time', return_value=(True, 'active')), patch('ui_window.TwitterFlowgodMonitor') as mock_tw, patch.object(FloatingWindow, 'load_session_messages'):
+            window = FloatingWindow()
+            mock_tw.assert_called_once()
+            window.collapse_panel()
+            self.assertTrue(window._compact)
+
+            # Historical twitter load should not trigger toast
+            hist_msg = {'tweet_id': '101', 'text': '$NVDA $1.5M CALL', 'author': '@FL0WG0D', '_history_load': True}
+            window.handle_incoming_twitter(hist_msg)
+            self.assertIsNone(window._active_toast)
+            self.assertEqual(window._unread, 0)
+
+            # Live twitter message triggers Killua toast
+            live_msg = {'tweet_id': '102', 'text': '$TSLA $2.0M CALL', 'author': '@FL0WG0D', '_history_load': False}
+            window.handle_incoming_twitter(live_msg)
+            self.assertIsNotNone(window._active_toast)
+            self.assertEqual(window._unread, 1)
+            window.close()
+
+    def test_killua_theme_switch_and_card_rendering(self):
+        from ui_window import FloatingWindow, KilluaBackgroundCard
+        from PyQt6.QtGui import QPainter, QImage
+        defaults = {'token': '', 'channel_id': '', 'opacity': 0.9, 'theme': 'dark', 'fixed_expanded': False}
+        with patch('ui_window.load_config', return_value=defaults), patch('ui_window.save_config'), patch.object(FloatingWindow, 'start_monitoring'), patch.object(FloatingWindow, 'load_session_messages'):
+            window = FloatingWindow()
+            self.assertEqual(window.theme, 'dark')
+            self.assertEqual(window.theme_btn.text(), '☀️')
+            self.assertIsInstance(window.card, KilluaBackgroundCard)
+
+            # Insert an order card
+            parsed = {'ticker': 'NVDA', 'direction': 'CALL', 'premium': '$2.5M', 'expiration': '26-10-18 150C', 'details': 'CALL'}
+            window.push_aggregated_order(parsed, '09-26 14:00:00', 'Tester', 'DC')
+            card = window.cards_map.get(('NVDA', 'CALL'))
+            self.assertIsNotNone(card)
+            self.assertEqual(card.theme, 'dark')
+
+            # Render Killua background card to QImage to verify paintEvent
+            img = QImage(345, 580, QImage.Format.Format_ARGB32)
+            painter = QPainter(img)
+            window.card.render(painter)
+            painter.end()
+
+            # Switch to light mode
+            window.toggle_theme()
+            self.assertEqual(window.theme, 'light')
+            self.assertEqual(window.theme_btn.text(), '🌙')
+            self.assertEqual(window.card.theme, 'light')
+            self.assertEqual(card.theme, 'light')
+
+            # Render light mode to verify no errors
+            painter2 = QPainter(img)
+            window.card.render(painter2)
+            painter2.end()
+            window.close()
+
+    def test_fixed_expanded_mode_persistence(self):
+        from ui_window import FloatingWindow
+        defaults = {'token': '', 'channel_id': '', 'opacity': 0.9, 'theme': 'dark', 'fixed_expanded': True}
+        with patch('ui_window.load_config', return_value=defaults), patch('ui_window.save_config'), patch.object(FloatingWindow, 'start_monitoring'), patch.object(FloatingWindow, 'load_session_messages'):
+            window = FloatingWindow()
+            self.assertTrue(window._pinned)
+            self.assertTrue(window.pin_btn.isChecked())
+            self.assertEqual(window.pin_btn.text(), '📌')
+            self.assertFalse(window._compact)
+
+            # collapse_panel should be a no-op when pinned
+            window.collapse_panel()
+            self.assertFalse(window._compact)
+
+            # Unpin
+            window.set_pinned(False)
+            self.assertFalse(window._pinned)
+            self.assertEqual(window.pin_btn.text(), '◇')
+            window.collapse_panel()
+            self.assertTrue(window._compact)
+            window.close()
+
 
 if __name__=='__main__': unittest.main()
+

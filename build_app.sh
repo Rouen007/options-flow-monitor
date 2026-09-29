@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
   --osx-bundle-identifier com.rouen.optionsflowmonitor \
   --add-binary '/usr/local/bin/tesseract:ocr' \
   --add-data '/usr/local/share/tessdata/eng.traineddata:tessdata' \
+  --add-data 'assets:assets' \
   --hidden-import Cocoa --hidden-import websockets.asyncio.client app_entry.py
 
 # Inject LSUIElement = 1 into Info.plist to allow the window to float across all Spaces and over Full Screen apps (like Doubao)

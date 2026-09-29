@@ -7,17 +7,39 @@ from concurrent.futures import ThreadPoolExecutor
 from order_utils import same_cross_source_order
 from datetime import datetime, timezone, timedelta, time as dt_time
 from zoneinfo import ZoneInfo
-from PyQt6.QtCore import Qt, QPoint, QRect, pyqtSignal, QObject, QTimer
+from PyQt6.QtCore import Qt, QPoint, QRect, QRectF, pyqtSignal, QObject, QTimer, QPropertyAnimation
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QScrollArea, QFrame, QPushButton, QLineEdit, QDialog, 
     QFormLayout, QGraphicsDropShadowEffect, QSlider, QCheckBox,
-    QSizeGrip, QGridLayout, QSizePolicy
+    QSizeGrip, QGridLayout, QSizePolicy, QComboBox
 )
-from PyQt6.QtGui import QColor, QFont, QCursor
+from PyQt6.QtGui import QColor, QFont, QCursor, QPixmap, QPainter, QPainterPath, QPen
+
+def get_asset_path(filename: str) -> str:
+    if getattr(sys, 'frozen', False):
+        if hasattr(sys, '_MEIPASS'):
+            p = os.path.join(sys._MEIPASS, "assets", filename)
+            if os.path.exists(p):
+                return p
+        p2 = os.path.join(os.path.dirname(sys.executable), "assets", filename)
+        if os.path.exists(p2):
+            return p2
+        p3 = os.path.join(os.path.dirname(sys.executable), "..", "Resources", "assets", filename)
+        if os.path.exists(p3):
+            return p3
+    base = os.path.dirname(os.path.abspath(__file__))
+    p = os.path.join(base, "assets", filename)
+    if os.path.exists(p):
+        return p
+    p4 = f"/Users/rouen/.gemini/antigravity/scratch/discord_order_monitor/assets/{filename}"
+    if os.path.exists(p4):
+        return p4
+    return ""
 
 try:
     import objc
+    from ctypes import c_void_p
     from Cocoa import (
         NSWindowCollectionBehaviorCanJoinAllSpaces,
         NSWindowCollectionBehaviorFullScreenAuxiliary,
@@ -52,6 +74,11 @@ def load_config():
         "gemini_api_key": "",
         "only_market_hours": True,
         "enable_image_ocr": True,
+        "enable_twitter": True,
+        "twitter_interval": 45,
+        "theme": "dark",
+        "fixed_expanded": False,
+        "vision_provider": "agy",
         "width": 345,
         "height": 580
     }
@@ -146,8 +173,16 @@ class SettingsDialog(QDialog):
         self.channel_input = QLineEdit(self.config.get("channel_id", ""))
         self.channel_input.setPlaceholderText("频道 ID（多个用逗号隔开）")
 
+        self.vision_combo = QComboBox()
+        self.vision_combo.addItem("agy (本地 Antigravity 视觉模型 · 推荐)", "agy")
+        self.vision_combo.addItem("codex (本地 OpenAI Codex CLI 模型)", "codex")
+        cur_prov = self.config.get("vision_provider", "agy")
+        idx = self.vision_combo.findData(cur_prov)
+        if idx >= 0:
+            self.vision_combo.setCurrentIndex(idx)
+
         self.gemini_key_input = QLineEdit(self.config.get("gemini_api_key", ""))
-        self.gemini_key_input.setPlaceholderText("Gemini API Key（用于解析截屏图片）")
+        self.gemini_key_input.setPlaceholderText("可选后备 Gemini API Key（默认优先使用本地模型）")
         self.gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
 
         self.filter_input = QLineEdit(self.config.get("filter_keyword", ""))
@@ -158,6 +193,15 @@ class SettingsDialog(QDialog):
 
         self.image_ocr_check = QCheckBox("启用图片智能解析（识别 Twitter 截图 / 黄金蛙等带图大单）")
         self.image_ocr_check.setChecked(self.config.get("enable_image_ocr", True))
+
+        self.twitter_check = QCheckBox("启用 X / Twitter 异动监控 (@FL0WG0D · opencli)")
+        self.twitter_check.setChecked(self.config.get("enable_twitter", True))
+
+        self.theme_check = QCheckBox("深色奇犽模式 (取消勾选即切换为高亮银白模式)")
+        self.theme_check.setChecked(self.config.get("theme", "dark") == "dark")
+
+        self.fixed_expanded_check = QCheckBox("固定展开常驻（不自动收起为贴边条）")
+        self.fixed_expanded_check.setChecked(self.config.get("fixed_expanded", False))
 
         current_op = int(self.config.get("opacity", 0.92) * 100)
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
@@ -173,10 +217,14 @@ class SettingsDialog(QDialog):
 
         form.addRow("Discord Token:", self.token_input)
         form.addRow("Discord 频道 ID:", self.channel_input)
-        form.addRow("Gemini API Key:", self.gemini_key_input)
+        form.addRow("视觉解析引擎:", self.vision_combo)
+        form.addRow("Gemini Key (后备):", self.gemini_key_input)
         form.addRow("标的过滤:", self.filter_input)
         form.addRow("时段策略:", self.market_hours_check)
         form.addRow("图文解析:", self.image_ocr_check)
+        form.addRow("X / Twitter:", self.twitter_check)
+        form.addRow("黑白模式:", self.theme_check)
+        form.addRow("展开模式:", self.fixed_expanded_check)
         form.addRow("窗口透明度:", op_layout)
 
         layout.addLayout(form)
@@ -233,6 +281,10 @@ class SettingsDialog(QDialog):
             "filter_keyword": self.filter_input.text().strip(),
             "only_market_hours": self.market_hours_check.isChecked(),
             "enable_image_ocr": self.image_ocr_check.isChecked(),
+            "enable_twitter": self.twitter_check.isChecked(),
+            "vision_provider": self.vision_combo.currentData() or "agy",
+            "theme": "dark" if self.theme_check.isChecked() else "light",
+            "fixed_expanded": self.fixed_expanded_check.isChecked(),
             "opacity": self.opacity_slider.value() / 100.0
         }
 
@@ -260,42 +312,89 @@ class SettingsDialog(QDialog):
 
 
 
+class KilluaBackgroundCard(QFrame):
+    """
+    奇犽主题专属底图容器：
+    - 渲染黑曜石（深色）或极简银白（浅色）底色
+    - 在背景中以柔和半透明（18%~22%）渲染奇犽与电芒水墨/图表水印底图
+    - 外层叠加抗锯齿圆角电光外框
+    """
+    def __init__(self, parent=None, theme="dark"):
+        super().__init__(parent)
+        self.setObjectName("MainCard")
+        self.theme = theme
+        self._dark_pixmap = None
+        self._light_pixmap = None
+        self.setStyleSheet("QFrame#MainCard { background: transparent; border: none; }")
+        self._load_images()
+
+    def _load_images(self):
+        dark_file = get_asset_path("killua_dark.jpg")
+        light_file = get_asset_path("killua_light.jpg")
+        if dark_file and os.path.exists(dark_file):
+            self._dark_pixmap = QPixmap(dark_file)
+        if light_file and os.path.exists(light_file):
+            self._light_pixmap = QPixmap(light_file)
+
+    def set_theme(self, theme: str):
+        self.theme = theme
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        
+        rect = QRectF(self.rect())
+        radius = 14.0
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(clip_path)
+        
+        # 1. 底色
+        if self.theme == "light":
+            painter.fillRect(rect, QColor("#F8FAFC"))
+            pixmap = self._light_pixmap
+            img_opacity = 0.22
+            border_color = QColor(2, 132, 199, 90) # Electric Sky Blue
+        else:
+            painter.fillRect(rect, QColor("#07090E"))
+            pixmap = self._dark_pixmap
+            img_opacity = 0.20
+            border_color = QColor(0, 240, 255, 65) # Electric Cyan
+            
+        # 2. 奇犽专属水印底图
+        if pixmap and not pixmap.isNull():
+            painter.save()
+            painter.setOpacity(img_opacity)
+            scaled = pixmap.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
+            x = (self.width() - scaled.width()) / 2
+            y = (self.height() - scaled.height()) / 2
+            painter.drawPixmap(int(x), int(y), scaled)
+            painter.restore()
+            
+        # 3. 外层发光边框
+        painter.setClipping(False)
+        pen = QPen(border_color, 1.5)
+        painter.setPen(pen)
+        painter.drawRoundedRect(rect.adjusted(0.75, 0.75, -0.75, -0.75), radius, radius)
+
+
 class AggregatedOrderCard(QFrame):
     """
     极客/量化终极审美卡片：
-    - 精致的半透明玻璃态暗色背景
+    - 精致的半透明玻璃态暗色/浅色背景
     - 细微的边框与渐变侧条指示 Call/Put
     - 标签化 Source 气泡
     - 等宽金融字体呈现权利金
     """
-    def __init__(self, ticker: str, direction: str):
+    def __init__(self, ticker: str, direction: str, theme: str = "dark"):
         super().__init__()
         self.ticker = ticker
         self.direction = direction
         self.orders = []
         self.is_collapsed = False
-
-        is_call = "CALL" in direction
-        self.badge_color = "#10B981" if is_call else "#F43F5E"  # Emerald vs Rose
-        self.border_color = "rgba(16, 185, 129, 0.25)" if is_call else "rgba(244, 63, 94, 0.25)"
-        self.badge_text = direction if direction in ("CALL", "PUT") else "未知"
-        if direction not in ("CALL", "PUT"):
-            self.badge_color = "#94A3B8"
-        self.dir_bg = "rgba(16, 185, 129, 0.12)" if is_call else "rgba(244, 63, 94, 0.12)"
-        
-        self.setStyleSheet(f"""
-            QFrame#AggCard {{
-                background-color: rgba(18, 21, 28, 0.78);
-                border: 1px solid rgba(255, 255, 255, 0.07);
-                border-left: 3px solid {self.badge_color};
-                border-radius: 8px;
-            }}
-            QFrame#AggCard:hover {{
-                background-color: rgba(24, 28, 38, 0.90);
-                border: 1px solid rgba(255, 255, 255, 0.14);
-                border-left: 3px solid {self.badge_color};
-            }}
-        """)
+        self.theme = theme
         self.setObjectName("AggCard")
 
         self.card_layout = QVBoxLayout(self)
@@ -325,20 +424,16 @@ class AggregatedOrderCard(QFrame):
 
         # 股票代号
         self.tick_lbl = QLabel(f"${self.ticker}")
-        self.tick_lbl.setStyleSheet(f"color: #FFFFFF; font-size: 13px; font-weight: 800; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif; letter-spacing: 0.5px;")
 
         # 方向胶囊标签
-        self.dir_badge = QLabel(self.badge_text)
-        self.dir_badge.setStyleSheet(f"background-color: {self.dir_bg}; color: {self.badge_color}; font-size: 9px; font-weight: 700; padding: 1px 5px; border-radius: 4px; border: 1px solid {self.border_color};")
+        self.dir_badge = QLabel("")
 
         # 异动频次气泡
         self.count_badge = QLabel("1 笔")
-        self.count_badge.setStyleSheet("color: #FBBF24; font-size: 9px; font-weight: 700; background-color: rgba(251, 191, 36, 0.10); padding: 1px 5px; border: 1px solid rgba(251, 191, 36, 0.25); padding: 2px 6px; border-radius: 4px;")
 
         # 最新成交时间
         self.latest_time_lbl = QLabel("")
         self.latest_time_lbl.setToolTip("最新成交时间 (美东 ET)")
-        self.latest_time_lbl.setStyleSheet("color: #64748B; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
 
         self.header_layout.addWidget(self.collapse_btn)
         self.header_layout.addWidget(self.tick_lbl)
@@ -356,6 +451,69 @@ class AggregatedOrderCard(QFrame):
         self.orders_rows_layout.setSpacing(3)
 
         self.card_layout.addWidget(self.orders_container)
+        self.apply_theme_style()
+
+    def set_theme(self, theme: str):
+        self.theme = theme
+        self.apply_theme_style()
+        self.refresh_display()
+
+    def apply_theme_style(self):
+        is_call = "CALL" in self.direction
+        is_dark = self.theme == "dark"
+        
+        if is_call:
+            self.badge_color = "#10B981" if is_dark else "#059669"
+            self.dir_bg = "rgba(16, 185, 129, 0.16)" if is_dark else "rgba(16, 185, 129, 0.12)"
+            self.border_color = "rgba(16, 185, 129, 0.45)" if is_dark else "rgba(16, 185, 129, 0.35)"
+        elif "PUT" in self.direction:
+            self.badge_color = "#FF0055" if is_dark else "#E11D48"
+            self.dir_bg = "rgba(255, 0, 85, 0.16)" if is_dark else "rgba(225, 29, 72, 0.12)"
+            self.border_color = "rgba(255, 0, 85, 0.45)" if is_dark else "rgba(225, 29, 72, 0.35)"
+        else:
+            self.badge_color = "#94A3B8"
+            self.dir_bg = "rgba(148, 163, 184, 0.15)"
+            self.border_color = "rgba(148, 163, 184, 0.35)"
+
+        self.badge_text = f"⚡ {self.direction}" if self.direction in ("CALL", "PUT") else "未知"
+
+        if is_dark:
+            self.setStyleSheet(f"""
+                QFrame#AggCard {{
+                    background-color: rgba(7, 9, 14, 0.78);
+                    border: 1px solid rgba(0, 240, 255, 0.12);
+                    border-left: 3px solid {self.badge_color};
+                    border-radius: 8px;
+                }}
+                QFrame#AggCard:hover {{
+                    background-color: rgba(13, 17, 26, 0.90);
+                    border: 1px solid rgba(0, 240, 255, 0.28);
+                    border-left: 3px solid {self.badge_color};
+                }}
+            """)
+            self.tick_lbl.setStyleSheet("color: #FFFFFF; font-size: 13px; font-weight: 800; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif; letter-spacing: 0.5px;")
+            self.count_badge.setStyleSheet("color: #FCEE0A; font-size: 9px; font-weight: 700; background-color: rgba(252, 238, 10, 0.12); padding: 1px 5px; border: 1px solid rgba(252, 238, 10, 0.30); border-radius: 4px;")
+            self.latest_time_lbl.setStyleSheet("color: #64748B; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
+        else:
+            self.setStyleSheet(f"""
+                QFrame#AggCard {{
+                    background-color: rgba(255, 255, 255, 0.86);
+                    border: 1px solid rgba(0, 0, 0, 0.08);
+                    border-left: 3px solid {self.badge_color};
+                    border-radius: 8px;
+                }}
+                QFrame#AggCard:hover {{
+                    background-color: rgba(255, 255, 255, 0.96);
+                    border: 1px solid rgba(0, 0, 0, 0.16);
+                    border-left: 3px solid {self.badge_color};
+                }}
+            """)
+            self.tick_lbl.setStyleSheet("color: #0F172A; font-size: 13px; font-weight: 800; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif; letter-spacing: 0.5px;")
+            self.count_badge.setStyleSheet("color: #B45309; font-size: 9px; font-weight: 700; background-color: rgba(245, 158, 11, 0.14); padding: 1px 5px; border: 1px solid rgba(245, 158, 11, 0.30); border-radius: 4px;")
+            self.latest_time_lbl.setStyleSheet("color: #64748B; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
+
+        self.dir_badge.setText(self.badge_text)
+        self.dir_badge.setStyleSheet(f"background-color: {self.dir_bg}; color: {self.badge_color}; font-size: 9px; font-weight: 700; padding: 1px 5px; border-radius: 4px; border: 1px solid {self.border_color};")
 
     def toggle_collapse(self):
         self.is_collapsed = not self.is_collapsed
@@ -410,20 +568,28 @@ class AggregatedOrderCard(QFrame):
             if child.widget():
                 child.widget().deleteLater()
 
+        is_dark = self.theme == "dark"
+        row_bg = "rgba(255, 255, 255, 0.025)" if is_dark else "rgba(0, 0, 0, 0.025)"
+        row_border = "rgba(255, 255, 255, 0.035)" if is_dark else "rgba(0, 0, 0, 0.05)"
+        row_hover = "rgba(255, 255, 255, 0.055)" if is_dark else "rgba(0, 0, 0, 0.055)"
+        prem_color = "#FCEE0A" if is_dark else "#D97706"
+        exp_color = "#E2E8F0" if is_dark else "#1E293B"
+        det_color = "#94A3B8" if is_dark else "#64748B"
+        time_color = "#64748B" if is_dark else "#94A3B8"
+
         display_orders = self.orders[:5]
         for idx, item in enumerate(display_orders):
             row_frame = QFrame()
             row_frame.setObjectName("OrderRow")
-            row_frame.setStyleSheet("""
-                QFrame#OrderRow {
-                    background: rgba(255, 255, 255, 0.025);
-                    border: 1px solid rgba(255, 255, 255, 0.035);
+            row_frame.setStyleSheet(f"""
+                QFrame#OrderRow {{
+                    background: {row_bg};
+                    border: 1px solid {row_border};
                     border-radius: 5px;
-                }
-                QFrame#OrderRow:hover {
-                    background: rgba(255, 255, 255, 0.055);
-                    border: 1px solid rgba(255, 255, 255, 0.07);
-                }
+                }}
+                QFrame#OrderRow:hover {{
+                    background: {row_hover};
+                }}
             """)
             r_layout = QGridLayout(row_frame)
             r_layout.setContentsMargins(4, 2, 4, 2)
@@ -445,7 +611,7 @@ class AggregatedOrderCard(QFrame):
             # 权利金 (等宽金融高亮)
             prem = item.get("premium", "")
             prem_lbl = QLabel(prem)
-            prem_lbl.setStyleSheet("color: #FBBF24; font-size: 12px; font-weight: 800; font-family: 'SF Mono', Menlo, Monaco, Consolas, monospace;")
+            prem_lbl.setStyleSheet(f"color: {prem_color}; font-size: 12px; font-weight: 800; font-family: 'SF Mono', Menlo, Monaco, Consolas, monospace;")
 
             # 到期日 / 行权价
             exp = item.get("expiration", "")
@@ -455,18 +621,18 @@ class AggregatedOrderCard(QFrame):
             exp_lbl.setMinimumWidth(0)
             exp_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             exp_lbl.setToolTip(exp)
-            exp_lbl.setStyleSheet("color: #E2E8F0; font-size: 11px; font-weight: 500; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
+            exp_lbl.setStyleSheet(f"color: {exp_color}; font-size: 11px; font-weight: 500; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
 
             # 均价 / 细节
             details = re.sub(r"(?:均价|AVG)\s*[:：]?\s*\$?\s*(\d+(?:\.\d+)?)", r"AVG $\1", item.get("details", ""), flags=re.I)
             det_lbl = QLabel(details)
             det_lbl.setWordWrap(True)
             det_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            det_lbl.setStyleSheet("color: #94A3B8; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
+            det_lbl.setStyleSheet(f"color: {det_color}; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;")
 
             # 时间 (仅时分秒，美东时间)
             time_sub = QLabel(item.get("time_str", "").split(" ")[-1])
-            time_sub.setStyleSheet("color: #64748B; font-size: 10px; font-family: 'SF Mono', Menlo, monospace;")
+            time_sub.setStyleSheet(f"color: {time_color}; font-size: 10px; font-family: 'SF Mono', Menlo, monospace;")
             time_sub.setToolTip(f"美东时间 (ET): {item.get('time_str', '')}")
 
             # Two compact lines keep amounts aligned and avoid horizontal overflow.
@@ -493,17 +659,249 @@ class AggregatedOrderCard(QFrame):
         return not self.orders
 
 
+class ToastPopup(QWidget):
+    """
+    奇犽·揍敌客『神速·电光石火』HUD Toast：
+    - 位于折叠贴边条正左侧，不抢占键盘/输入焦点
+    - 具备全屏穿透能力（NSPanel + Layer 27+）
+    - 暗夜黑曜石底色 (#07090E) + 疾风迅雷电芒光晕（CALL: 极光冰电蓝 #00F0FF / PUT: 暗杀血刃红 #FF0055）
+    - 闪电徽标 ⚡ + 银发白锐利字体 + 高压雷光金数额 (#FCEE0A)
+    - 10 秒后平滑淡出；鼠标悬停暂停计时；点击直接展开主监控面板
+    """
+    def __init__(self, parent_window, parsed: dict, time_str: str, source_badge: str = "DC"):
+        super().__init__()
+        self.parent_window = parent_window
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint |
+            Qt.WindowType.WindowStaysOnTopHint |
+            Qt.WindowType.Tool |
+            Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        
+        self.card = QFrame(self)
+        direction = parsed.get("direction", "CALL").upper()
+        ticker = parsed.get("ticker", "UNKNOWN")
+        is_call = "CALL" in direction
+        
+        self.theme = getattr(parent_window, "theme", "dark")
+        is_dark = self.theme == "dark"
+        
+        # 方向色系：CALL 经典生机绿 / PUT 暗杀血刃红
+        if is_call:
+            dir_color = "#10B981" if is_dark else "#059669"
+            dir_bg = "rgba(16, 185, 129, 0.16)" if is_dark else "rgba(16, 185, 129, 0.12)"
+            border_glow = "#10B981" if is_dark else "#059669"
+            aura_color = QColor(16, 185, 129, 130)
+            badge_icon = "⚡ CALL"
+        else:
+            dir_color = "#FF0055" if is_dark else "#E11D48"
+            dir_bg = "rgba(255, 0, 85, 0.16)" if is_dark else "rgba(225, 29, 72, 0.12)"
+            border_glow = "#FF0055" if is_dark else "#E11D48"
+            aura_color = QColor(255, 0, 85, 130)
+            badge_icon = "⚡ PUT"
+
+        card_bg = "#07090E" if is_dark else "#FFFFFF"
+        ticker_color = "#FFFFFF" if is_dark else "#0F172A"
+        exp_color = "#7DD3FC" if is_dark else "#0284C7"
+        prem_color = "#FCEE0A" if is_dark else "#D97706"
+        dtl_color = "#CBD5E1" if is_dark else "#475569"
+        time_color = "#64748B" if is_dark else "#94A3B8"
+        src_bg = "rgba(255, 255, 255, 0.08)" if is_dark else "rgba(0, 0, 0, 0.05)"
+        src_color = "#94A3B8" if is_dark else "#64748B"
+        src_border = "rgba(255, 255, 255, 0.15)" if is_dark else "rgba(0, 0, 0, 0.12)"
+        
+        self.card.setStyleSheet(f"""
+            QFrame {{
+                background-color: {card_bg};
+                border: 1.5px solid {border_glow};
+                border-radius: 9px;
+            }}
+        """)
+        
+        card_layout = QVBoxLayout(self.card)
+        card_layout.setContentsMargins(12, 8, 12, 8)
+        card_layout.setSpacing(4)
+        
+        # 行 1: 闪电方向胶囊、白发银光标的、到期日、来源徽标
+        row1 = QHBoxLayout()
+        row1.setSpacing(7)
+        
+        dir_lbl = QLabel(badge_icon)
+        dir_lbl.setStyleSheet(f"""
+            background: {dir_bg};
+            color: {dir_color};
+            font-weight: 800;
+            font-size: 11px;
+            border-radius: 4px;
+            padding: 1px 5px;
+            border: 1px solid {dir_color};
+            letter-spacing: 0.5px;
+        """)
+        
+        display_ticker = ticker if ticker.startswith("$") else f"${ticker}"
+        ticker_lbl = QLabel(display_ticker)
+        ticker_lbl.setStyleSheet(f"""
+            color: {ticker_color};
+            font-weight: 800;
+            font-size: 14px;
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+            letter-spacing: 0.5px;
+        """)
+        
+        exp = parsed.get("expiration", "")
+        exp_lbl = QLabel(f"EXP {exp}" if exp and not exp.startswith("EXP") else exp)
+        exp_lbl.setStyleSheet(f"color: {exp_color}; font-size: 11px; font-weight: 600; font-family: -apple-system, BlinkMacSystemFont, sans-serif;")
+        
+        row1.addWidget(dir_lbl)
+        row1.addWidget(ticker_lbl)
+        if exp:
+            row1.addWidget(exp_lbl)
+        row1.addStretch()
+        
+        src_lbl = QLabel(f"⚡ {source_badge}")
+        src_lbl.setStyleSheet(f"""
+            background: {src_bg};
+            color: {src_color};
+            font-size: 9px;
+            font-weight: 700;
+            padding: 1px 5px;
+            border-radius: 4px;
+            border: 1px solid {src_border};
+        """)
+        row1.addWidget(src_lbl)
+        
+        # 行 2: 高压雷芒金数额、行权明细、时间
+        row2 = QHBoxLayout()
+        row2.setSpacing(7)
+        
+        prem = parsed.get("premium", "")
+        prem_lbl = QLabel(f"💰 {prem}" if prem and not prem.startswith("💰") else prem)
+        prem_lbl.setStyleSheet(f"""
+            color: {prem_color};
+            font-weight: 800;
+            font-size: 13px;
+            font-family: 'SF Mono', Menlo, Consolas, monospace;
+            letter-spacing: 0.3px;
+        """)
+        
+        dtl = parsed.get("details", "")
+        dtl_lbl = QLabel(dtl if dtl else "")
+        dtl_lbl.setStyleSheet(f"color: {dtl_color}; font-size: 11px; font-weight: 500;")
+        
+        row2.addWidget(prem_lbl)
+        if dtl:
+            row2.addWidget(dtl_lbl)
+        row2.addStretch()
+        
+        time_part = time_str.split(" ")[-1] if " " in time_str else time_str
+        time_lbl = QLabel(time_part)
+        time_lbl.setStyleSheet(f"color: {time_color}; font-size: 10px; font-family: 'SF Mono', Menlo, monospace;")
+        row2.addWidget(time_lbl)
+        
+        card_layout.addLayout(row1)
+        card_layout.addLayout(row2)
+        main_layout.addWidget(self.card)
+        
+        # 阴影光晕
+        shadow = QGraphicsDropShadowEffect(self)
+        if is_dark:
+            shadow.setBlurRadius(22)
+            shadow.setColor(aura_color)
+            shadow.setOffset(0, 0)
+        else:
+            shadow.setBlurRadius(16)
+            shadow.setColor(QColor(0, 0, 0, 50))
+            shadow.setOffset(0, 4)
+        self.card.setGraphicsEffect(shadow)
+        
+        self.setFixedSize(290, 72)
+        self.setWindowOpacity(0.97)
+        self.position_near_parent()
+        
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(10000)
+        self.timer.timeout.connect(self.fade_out)
+        self.timer.start()
+
+    def position_near_parent(self):
+        screen = self.parent_window.screen()
+        if not screen:
+            screen = QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QRect(0, 0, 1440, 900)
+        
+        x = self.parent_window.x() - self.width() - 8
+        if x < geo.left():
+            x = geo.right() - 28 - self.width() - 8
+        y = max(geo.top() + 8, min(self.parent_window.y(), geo.bottom() - self.height() - 8))
+        self.move(x, y)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if HAS_COCOA:
+            def _apply():
+                try:
+                    win_id = int(self.winId())
+                    ns_view = objc.objc_object(c_void_p=win_id)
+                    ns_window = ns_view.window()
+                    if ns_window:
+                        behavior = (
+                            NSWindowCollectionBehaviorCanJoinAllSpaces | 
+                            NSWindowCollectionBehaviorFullScreenAuxiliary
+                        )
+                        ns_window.setCollectionBehavior_(behavior)
+                        if hasattr(ns_window, 'setFloatingPanel_'):
+                            ns_window.setFloatingPanel_(True)
+                        ns_window.setLevel_(NSStatusWindowLevel + 3)
+                        ns_window.setHidesOnDeactivate_(False)
+                        ns_window.orderFrontRegardless()
+                except Exception:
+                    pass
+            QTimer.singleShot(20, _apply)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self.timer.stop()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self.timer.start(2500)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.parent_window.expand_panel()
+            self.close()
+        super().mousePressEvent(event)
+
+    def fade_out(self):
+        self.anim = QPropertyAnimation(self, b"windowOpacity")
+        self.anim.setDuration(300)
+        self.anim.setStartValue(self.windowOpacity())
+        self.anim.setEndValue(0.0)
+        self.anim.finished.connect(self.close)
+        self.anim.start()
+
+
 class FloatingWindow(QWidget):
+
     def __init__(self):
         super().__init__()
         self.config = load_config()
+        self.theme = self.config.get("theme", "dark")
+        self._pinned = self.config.get("fixed_expanded", False)
         self._compact = False
         self._changing_geometry = False
         self._settings_open = False
-        self._pinned = False
         self._unread = 0
         self._dragging = False
         self._closing = False
+        self._active_toast = None
         self._workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="discord-images")
         self._history_workers = ThreadPoolExecutor(max_workers=1, thread_name_prefix="discord-history")
         self._pending_ids = set()
@@ -537,12 +935,18 @@ class FloatingWindow(QWidget):
         self._hover_timer.setInterval(80)
         self._hover_timer.timeout.connect(self.check_cursor_hover)
         self._hover_timer.start()
-        QTimer.singleShot(0, self.collapse_panel)
+        if not self._pinned:
+            QTimer.singleShot(0, self.collapse_panel)
         self.start_monitoring()
 
         self.market_check_timer = QTimer(self)
         self.market_check_timer.timeout.connect(self.check_market_status)
         self.market_check_timer.start(60000)
+
+        self.mock_timer = QTimer(self)
+        self.mock_timer.timeout.connect(self._check_mock_trigger)
+        self.mock_timer.start(500)
+
 
     def init_ui(self):
         self.setWindowFlags(
@@ -563,23 +967,18 @@ class FloatingWindow(QWidget):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(10, 10, 10, 10)
 
-        # 主卡片外框 - 现代化磨砂太空灰
-        self.card = QFrame(self)
-        self.card.setStyleSheet("""
-            QFrame#MainCard {
-                background-color: #0D1017;
-                border: 1px solid rgba(255, 255, 255, 0.10);
-                border-radius: 14px;
-            }
-        """)
-        self.card.setObjectName("MainCard")
+        # 主卡片外框 - 奇犽主题专属底图容器
+        self.card = KilluaBackgroundCard(self, theme=self.theme)
 
         # 弥散柔和阴影
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(28)
-        shadow.setColor(QColor(0, 0, 0, 200))
-        shadow.setOffset(0, 6)
-        self.card.setGraphicsEffect(shadow)
+        self.card_shadow = QGraphicsDropShadowEffect(self)
+        self.card_shadow.setBlurRadius(28)
+        if self.theme == "dark":
+            self.card_shadow.setColor(QColor(0, 0, 0, 220))
+        else:
+            self.card_shadow.setColor(QColor(15, 23, 42, 50))
+        self.card_shadow.setOffset(0, 6)
+        self.card.setGraphicsEffect(self.card_shadow)
 
         card_layout = QVBoxLayout(self.card)
         card_layout.setContentsMargins(14, 12, 14, 10)
@@ -589,13 +988,13 @@ class FloatingWindow(QWidget):
         title_bar = QHBoxLayout()
         title_bar.setSpacing(8)
 
-        # 脉冲呼吸感状态绿点
+        # 脉冲呼吸感状态电光点
         self.status_dot = QLabel("●")
-        self.status_dot.setStyleSheet("color: #10B981; font-size: 11px;")
+        self.status_dot.setStyleSheet(f"color: {'#00F0FF' if self.theme == 'dark' else '#0284C7'}; font-size: 11px;")
 
-        self.title_lbl = QLabel("FLOW")
-        self.title_lbl.setStyleSheet("""
-            color: #F8FAFC; 
+        self.title_lbl = QLabel("⚡ FLOW")
+        self.title_lbl.setStyleSheet(f"""
+            color: {'#00F0FF' if self.theme == 'dark' else '#0284C7'}; 
             font-weight: 800; 
             font-size: 13px; 
             font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
@@ -611,23 +1010,68 @@ class FloatingWindow(QWidget):
         self.sort_btn = QPushButton("⏱ 最新时间")
         self.sort_btn.setFixedHeight(22)
         self.sort_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.sort_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(255, 255, 255, 0.05);
-                color: #94A3B8;
-                border: 1px solid rgba(255, 255, 255, 0.10);
+        sort_bg = "rgba(255, 255, 255, 0.05)" if self.theme == "dark" else "rgba(0, 0, 0, 0.05)"
+        sort_border = "rgba(255, 255, 255, 0.10)" if self.theme == "dark" else "rgba(0, 0, 0, 0.10)"
+        sort_color = "#94A3B8" if self.theme == "dark" else "#475569"
+        self.sort_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {sort_bg};
+                color: {sort_color};
+                border: 1px solid {sort_border};
                 font-size: 10px;
                 font-weight: 600;
                 padding: 0 8px;
                 border-radius: 11px;
-            }
-            QPushButton:hover {
+            }}
+            QPushButton:hover {{
                 background: rgba(255, 255, 255, 0.10);
                 color: #F8FAFC;
                 border: 1px solid rgba(255, 255, 255, 0.18);
-            }
+            }}
         """)
         self.sort_btn.clicked.connect(self.toggle_sort_mode)
+
+        # ☀️ / 🌙 黑白主题快捷切换
+        self.theme_btn = QPushButton("☀️" if self.theme == "dark" else "🌙")
+        self.theme_btn.setFixedSize(22, 22)
+        self.theme_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.theme_btn.setToolTip("切换黑白模式 (深色/浅色奇犽)")
+        self.theme_btn.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: none;
+                font-size: 12px;
+                border-radius: 11px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 0.12);
+            }
+        """)
+        self.theme_btn.clicked.connect(self.toggle_theme)
+
+        # 📌 / ◇ 固定展开常驻按钮
+        self.pin_btn = QPushButton("📌" if self._pinned else "◇")
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setChecked(self._pinned)
+        self.pin_btn.setFixedSize(22, 22)
+        self.pin_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.pin_btn.setToolTip("固定展开常驻桌面 (不自动收起)")
+        self.pin_btn.setStyleSheet("""
+            QPushButton {
+                color: #94A3B8;
+                background: transparent;
+                border: 0;
+                font-size: 12px;
+                border-radius: 11px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 0.08);
+            }
+            QPushButton:checked {
+                color: #FBBF24;
+            }
+        """)
+        self.pin_btn.toggled.connect(self.set_pinned)
 
         # ⚙️ 设置按钮
         cfg_btn = QPushButton("⚙")
@@ -673,12 +1117,7 @@ class FloatingWindow(QWidget):
         title_bar.addWidget(self.status_text)
         title_bar.addStretch()
         title_bar.addWidget(self.sort_btn)
-        self.pin_btn = QPushButton("◇")
-        self.pin_btn.setCheckable(True)
-        self.pin_btn.setFixedSize(22, 22)
-        self.pin_btn.setToolTip("固定展开")
-        self.pin_btn.setStyleSheet("QPushButton {color:#94A3B8;background:transparent;border:0;} QPushButton:checked {color:#FBBF24;}")
-        self.pin_btn.toggled.connect(self.set_pinned)
+        title_bar.addWidget(self.theme_btn)
         title_bar.addWidget(self.pin_btn)
         title_bar.addWidget(cfg_btn)
         title_bar.addWidget(close_btn)
@@ -739,15 +1178,23 @@ class FloatingWindow(QWidget):
 
         card_layout.addLayout(bottom_bar)
         main_layout.addWidget(self.card)
-        self.edge_label = QLabel("F\nL\nO\nW\n·\n0", self)
+        self.edge_label = QLabel("⚡\nF\nL\nO\nW\n·\n0", self)
         self.edge_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.edge_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.edge_label.setStyleSheet("background:#151B28;color:#CBD5E1;border:1px solid #475569;border-radius:7px;font-size:10px;font-weight:700;")
+        self.edge_label.setStyleSheet("""
+            background: #07090E;
+            color: #00F0FF;
+            border: 1.5px solid rgba(0, 240, 255, 0.55);
+            border-radius: 8px;
+            font-size: 10px;
+            font-weight: 800;
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+        """)
         self.edge_label.hide()
         self.unread_dot = QLabel(self.edge_label)
-        self.unread_dot.setGeometry(18, 4, 7, 7)
+        self.unread_dot.setGeometry(18, 5, 7, 7)
         self.unread_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.unread_dot.setStyleSheet("background:#FF453A;border:0;border-radius:3px;")
+        self.unread_dot.setStyleSheet("background: #FF0055; border: 0; border-radius: 3.5px;")
         self.unread_dot.hide()
 
         screen = QApplication.primaryScreen()
@@ -771,9 +1218,56 @@ class FloatingWindow(QWidget):
 
     def set_pinned(self, pinned):
         self._pinned = pinned
-        self.pin_btn.setText("◆" if pinned else "◇")
+        self.pin_btn.setText("📌" if pinned else "◇")
+        self.pin_btn.setChecked(pinned)
+        self.config["fixed_expanded"] = pinned
+        save_config(self.config)
         if not pinned and not self.underMouse():
             self._collapse_timer.start()
+
+    def toggle_theme(self):
+        new_theme = "light" if self.theme == "dark" else "dark"
+        self.apply_theme(new_theme)
+
+    def apply_theme(self, theme: str):
+        self.theme = theme
+        self.config["theme"] = theme
+        save_config(self.config)
+
+        is_dark = theme == "dark"
+
+        if hasattr(self, 'theme_btn'):
+            self.theme_btn.setText("☀️" if is_dark else "🌙")
+
+        if hasattr(self, 'card') and hasattr(self.card, 'set_theme'):
+            self.card.set_theme(theme)
+
+        if hasattr(self, 'card_shadow'):
+            if is_dark:
+                self.card_shadow.setColor(QColor(0, 0, 0, 220))
+            else:
+                self.card_shadow.setColor(QColor(15, 23, 42, 50))
+
+        if hasattr(self, 'title_lbl'):
+            self.title_lbl.setStyleSheet(f"color: {'#00F0FF' if is_dark else '#0284C7'}; font-weight: 800; font-size: 13px; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif; letter-spacing: 1px;")
+
+        if hasattr(self, 'status_dot'):
+            self.status_dot.setStyleSheet(f"color: {'#00F0FF' if is_dark else '#0284C7'}; font-size: 11px;")
+
+        if hasattr(self, 'sort_btn') and self.sort_mode == "time":
+            sort_bg = "rgba(255, 255, 255, 0.05)" if is_dark else "rgba(0, 0, 0, 0.05)"
+            sort_border = "rgba(255, 255, 255, 0.10)" if is_dark else "rgba(0, 0, 0, 0.10)"
+            sort_color = "#94A3B8" if is_dark else "#475569"
+            self.sort_btn.setStyleSheet(f"QPushButton {{ background: {sort_bg}; color: {sort_color}; border: 1px solid {sort_border}; font-size: 10px; font-weight: 600; padding: 0 8px; border-radius: 11px; }}")
+
+        if hasattr(self, 'market_lbl'):
+            self.market_lbl.setStyleSheet(f"color: {'#475569' if is_dark else '#64748B'}; font-size: 10px; font-family: -apple-system, BlinkMacSystemFont, sans-serif;")
+
+        if hasattr(self, 'edge_label'):
+            self.update_edge_label()
+
+        for card in self.cards_map.values():
+            card.set_theme(theme)
 
     def enterEvent(self, event):
         super().enterEvent(event)
@@ -816,8 +1310,25 @@ class FloatingWindow(QWidget):
             self.collapse_panel()
 
     def update_edge_label(self):
-        self.edge_label.setText("F\nL\nO\nW\n·\n" + (str(self._unread) if self._unread < 100 else "99+"))
+        count_str = str(self._unread) if self._unread < 100 else "99+"
+        self.edge_label.setText(f"⚡\nF\nL\nO\nW\n·\n{count_str}")
         self.unread_dot.setVisible(self._unread > 0)
+        is_dark = getattr(self, "theme", "dark") == "dark"
+        edge_bg = "#07090E" if is_dark else "#F8FAFC"
+        edge_color = "#00F0FF" if is_dark else "#0284C7"
+        if self._unread > 0:
+            border_color = "#00F0FF" if is_dark else "#0284C7"
+        else:
+            border_color = "rgba(0, 240, 255, 0.45)" if is_dark else "rgba(2, 132, 199, 0.45)"
+        self.edge_label.setStyleSheet(f"""
+            background: {edge_bg};
+            color: {edge_color};
+            border: 1.5px solid {border_color};
+            border-radius: 8px;
+            font-size: 10px;
+            font-weight: 800;
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+        """)
 
     def collapse_panel(self):
         if self._compact or self._pinned or self._settings_open or self._closing:
@@ -828,16 +1339,17 @@ class FloatingWindow(QWidget):
         self.card.hide()
         self.layout().setContentsMargins(0, 0, 0, 0)
         self.setMinimumSize(0, 0)
-        self.setMaximumSize(28, 116)
-        self.resize(28, 116)
-        y = max(geo.top(), min(self.y(), geo.bottom() - 115))
+        self.setMaximumSize(28, 128)
+        self.resize(28, 128)
+        y = max(geo.top(), min(self.y(), geo.bottom() - 127))
         self.move(geo.right() - 27, y)
-        self.edge_label.setGeometry(0, 0, 28, 116)
+        self.edge_label.setGeometry(0, 0, 28, 128)
         self.update_edge_label()
         self.edge_label.show()
         self._changing_geometry = False
         self._expand_timer.stop()
         self._collapse_timer.stop()
+        QTimer.singleShot(20, self.apply_macos_fullscreen_behavior)
 
     def expand_panel(self):
         if not self._compact or self._dragging or self._closing:
@@ -859,6 +1371,14 @@ class FloatingWindow(QWidget):
         self._changing_geometry = False
         self._expand_timer.stop()
         self._collapse_timer.stop()
+        QTimer.singleShot(20, self.apply_macos_fullscreen_behavior)
+        if getattr(self, '_active_toast', None):
+            try:
+                self._active_toast.close()
+            except Exception:
+                pass
+            self._active_toast = None
+
 
 
 
@@ -914,8 +1434,7 @@ class FloatingWindow(QWidget):
                 ns_window.setCollectionBehavior_(behavior)
                 if hasattr(ns_window, 'setFloatingPanel_'):
                     ns_window.setFloatingPanel_(True)
-                # Layer 27 (NSStatusWindowLevel + 2) is the exact overlay layer used by Doubao and macOS status panels
-                level = (NSStatusWindowLevel + 4) if target_widget else (NSStatusWindowLevel + 2)
+                level = (NSScreenSaverWindowLevel + 2)
                 ns_window.setLevel_(level)
                 ns_window.setHidesOnDeactivate_(False)
                 ns_window.orderFrontRegardless()
@@ -953,12 +1472,19 @@ class FloatingWindow(QWidget):
         dialog = SettingsDialog(self, self.config)
         if dialog.exec():
             new_cfg = dialog.get_data()
+            theme_changed = new_cfg.get("theme") != self.theme
+            pinned_changed = new_cfg.get("fixed_expanded") != self._pinned
             self.config.update(new_cfg)
             save_config(self.config)
             self.setWindowOpacity(self.config.get("opacity", 0.92))
+            if theme_changed:
+                self.apply_theme(new_cfg.get("theme", "dark"))
+            if pinned_changed:
+                self.set_pinned(new_cfg.get("fixed_expanded", False))
             if self.twitter_client:
                 self.twitter_client.enable_image_ocr = self.config.get("enable_image_ocr", True)
                 self.twitter_client.update_key(self.config.get("gemini_api_key", ""))
+                self.twitter_client.update_provider(self.config.get("vision_provider", "agy"))
                 self.twitter_client.update_force_monitor(not self.config.get("only_market_hours", True))
             self.start_monitoring()
         self._settings_open = False
@@ -1037,6 +1563,21 @@ class FloatingWindow(QWidget):
             )
             self.dc_client.start()
 
+        if self.config.get("enable_twitter", True):
+            try:
+                self.twitter_client = TwitterFlowgodMonitor(
+                    gemini_api_key=self.config.get("gemini_api_key", ""),
+                    on_tweet_callback=lambda tw: self.bridge.new_twitter_message.emit(tw),
+                    on_status_callback=lambda st: self.bridge.status_update.emit(st),
+                    check_interval_sec=self.config.get("twitter_interval", 45),
+                    force_monitor=not self.config.get("only_market_hours", True),
+                    enable_image_ocr=self.config.get("enable_image_ocr", True),
+                    preferred_provider=self.config.get("vision_provider", "agy")
+                )
+                self.twitter_client.start()
+            except Exception as e:
+                print(f"[OptionsFlowMonitor] Failed to start Twitter monitor: {e}", file=sys.stderr)
+
         self.load_session_messages(startup=True)
 
     def update_status(self, text: str):
@@ -1044,10 +1585,10 @@ class FloatingWindow(QWidget):
             text = '💤 非监控时段 · 已暂停'
         self.status_text.setText(text)
         self.status_text.setToolTip(text)
-        if "🟢" in text or "已连接" in text or "实时监控中" in text or "交易进行中" in text:
-            self.status_dot.setStyleSheet("color: #10B981; font-size: 11px;")
+        if "🟢" in text or "已连接" in text or "实时监控中" in text or "交易进行中" in text or "监控中" in text:
+            self.status_dot.setStyleSheet("color: #00F0FF; font-size: 11px;")
         elif "🟡" in text or "重连" in text or "Gemini" in text or "准备" in text:
-            self.status_dot.setStyleSheet("color: #FBBF24; font-size: 11px;")
+            self.status_dot.setStyleSheet("color: #FCEE0A; font-size: 11px;")
         else:
             self.status_dot.setStyleSheet("color: #64748B; font-size: 11px;")
 
@@ -1122,11 +1663,58 @@ class FloatingWindow(QWidget):
             card = self.cards_map[key]
             card.add_order(order_item)
         else:
-            card = AggregatedOrderCard(ticker, direction)
+            card = AggregatedOrderCard(ticker, direction, theme=self.theme)
             card.add_order(order_item)
             self.cards_map[key] = card
 
         self.re_sort_cards()
+
+    def show_toast_popup(self, parsed: dict, time_str: str, source_badge: str = "DC"):
+        if not self._compact or self._closing:
+            return
+        try:
+            if getattr(self, '_active_toast', None):
+                try:
+                    self._active_toast.close()
+                except Exception:
+                    pass
+            self._active_toast = ToastPopup(self, parsed, time_str, source_badge)
+            self._active_toast.show()
+        except Exception as e:
+            print(f"[OptionsFlowMonitor] Failed to show toast: {e}", file=sys.stderr)
+
+    def inject_mock_order(self, ticker="NVDA", direction="CALL", premium="$1.5M", expiration="26-10-18", details="$145 CALL"):
+        parsed = {
+            "ticker": str(ticker).upper(),
+            "direction": str(direction).upper(),
+            "premium": str(premium),
+            "expiration": str(expiration),
+            "details": str(details)
+        }
+        time_str = datetime.now(NY_TZ).strftime("%m-%d %H:%M:%S")
+        if self._compact:
+            self._unread += 1
+            self.update_edge_label()
+            self.show_toast_popup(parsed, time_str, source_badge="MOCK")
+        self.push_aggregated_order(parsed, time_str, "Simulator", source_badge="MOCK")
+
+    def _check_mock_trigger(self):
+        trigger_path = os.path.expanduser("~/.discord_order_monitor_mock.json")
+        if os.path.exists(trigger_path):
+            try:
+                with open(trigger_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                os.remove(trigger_path)
+                if isinstance(data, list):
+                    for item in data:
+                        self.inject_mock_order(**item)
+                elif isinstance(data, dict):
+                    self.inject_mock_order(**data)
+            except Exception as e:
+                try:
+                    os.remove(trigger_path)
+                except Exception:
+                    pass
 
     def add_dc_card(self, data: dict):
         msg_id = ('DC', data.get('id'))
@@ -1190,6 +1778,7 @@ class FloatingWindow(QWidget):
         if self._compact and not data.get('_history_load'):
             self._unread += 1
             self.update_edge_label()
+            self.show_toast_popup(parsed, time_str, source_badge="DC")
         self.push_aggregated_order(parsed, time_str, author, source_badge="DC", timestamp=timestamp)
         self.prune_retained_orders()
 
@@ -1234,11 +1823,21 @@ class FloatingWindow(QWidget):
             if not any(kw.lower() in full_search.lower() for kw in kws):
                 return
 
+        if self._compact and not data.get('_history_load'):
+            self._unread += 1
+            self.update_edge_label()
+            self.show_toast_popup(parsed, time_str, source_badge="X")
         self.push_aggregated_order(parsed, time_str, author, source_badge="X", timestamp=timestamp)
         self.prune_retained_orders()
 
     def closeEvent(self, event):
         self._closing = True
+        if getattr(self, '_active_toast', None):
+            try:
+                self._active_toast.close()
+            except Exception:
+                pass
+            self._active_toast = None
         if self.dc_client:
             self.dc_client.stop()
         if self.twitter_client:
@@ -1246,6 +1845,7 @@ class FloatingWindow(QWidget):
         self._workers.shutdown(wait=False, cancel_futures=True)
         self._history_workers.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
+
 
 
 def main():

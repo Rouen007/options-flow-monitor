@@ -2,16 +2,17 @@ import json
 import time
 import subprocess
 import threading
+import shutil
 from typing import Callable, Optional, List, Dict
 from gemini_analyzer import GeminiImageAnalyzer
 from ocr_engine import fetch_and_parse_image
 from market_timer import is_market_monitoring_time
 
-OPENCLI_PATH = "/Users/rouen/.npm-global/bin/opencli"
+OPENCLI_PATH = shutil.which("opencli") or "/Users/rouen/.npm-global/bin/opencli"
 
 class TwitterFlowgodMonitor:
-    def __init__(self, gemini_api_key: str, on_tweet_callback: Callable[[Dict], None], on_status_callback: Optional[Callable[[str], None]] = None, check_interval_sec: int = 60, force_monitor: bool = False, enable_image_ocr: bool = True):
-        self.analyzer = GeminiImageAnalyzer(gemini_api_key)
+    def __init__(self, gemini_api_key: str = "", on_tweet_callback: Callable[[Dict], None] = None, on_status_callback: Optional[Callable[[str], None]] = None, check_interval_sec: int = 60, force_monitor: bool = False, enable_image_ocr: bool = True, preferred_provider: str = "agy"):
+        self.analyzer = GeminiImageAnalyzer(gemini_api_key, preferred_provider=preferred_provider)
         self.on_tweet_callback = on_tweet_callback
         self.on_status_callback = on_status_callback
         self.check_interval_sec = check_interval_sec
@@ -24,6 +25,9 @@ class TwitterFlowgodMonitor:
 
     def update_key(self, key: str):
         self.analyzer.api_key = key
+
+    def update_provider(self, provider: str):
+        self.analyzer.preferred_provider = provider
 
     def update_force_monitor(self, force: bool):
         self.force_monitor = force
@@ -88,11 +92,13 @@ class TwitterFlowgodMonitor:
                     ai_analysis = None
                     if media_urls and self.enable_image_ocr:
                         ai_analysis = fetch_and_parse_image(media_urls[0])
-                        if self.enable_image_ocr and self.analyzer.api_key and (not ai_analysis or not all(ai_analysis.get(k) for k in ("ticker", "expiration", "premium"))):
-                            self._notify_status("🤖 Gemini 视觉模型解析中...")
-                            gemini_res = self.analyzer.analyze_image_url(media_urls[0], tweet_text=text)
-                            if gemini_res and not gemini_res.get("error"):
-                                ai_analysis = gemini_res
+                        # 若普通 OCR 无法提取出核心三要素，调用本地大模型 (agy / codex) 或远程 Gemini 解析
+                        if not ai_analysis or not all(ai_analysis.get(k) for k in ("ticker", "expiration", "premium")):
+                            prov_name = self.analyzer.preferred_provider
+                            self._notify_status(f"🤖 本地视觉模型 ({prov_name}) 解析中...")
+                            model_res = self.analyzer.analyze_image_url(media_urls[0], tweet_text=text)
+                            if model_res and not model_res.get("error"):
+                                ai_analysis = model_res
 
                     payload = {
                         "source": "twitter",
@@ -102,7 +108,8 @@ class TwitterFlowgodMonitor:
                         "url": tw.get("url"),
                         "media_urls": media_urls,
                         "created_at": tw.get("created_at"),
-                        "ai_analysis": ai_analysis
+                        "ai_analysis": ai_analysis,
+                        "_history_load": initial_batch
                     }
                     if not self.is_running:
                         break

@@ -3,22 +3,44 @@ import json
 import base64
 import requests
 from typing import Optional, Dict
+from model_providers import vision_dispatcher, analyze_option_image
 
 class GeminiImageAnalyzer:
     """
-    通过 Google Gemini 官方 API 解析 FL0WG0D 等推特期权大单截屏图片。
-    提取：标的 (Ticker)、看涨/看跌 (Call/Put)、到期日 (Exp)、行权价 (Strike)、
-    总金额 (Premium/Size)、订单细节 (Sweep/Split, Spot, Ask/Bid) 及简要观点。
+    期权大单截屏多模态解析器。
+    默认首选本地 `agy` (Antigravity gemini-3.8-flash-high) 模型，免 API Key 依赖；
+    支持扩展至 `codex` 等其他本地模型；
+    在配置了 API Key 且本地引擎不可用时平滑降级至 Google REST API。
     """
-    def __init__(self, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None, preferred_provider: str = "agy"):
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+        self.preferred_provider = preferred_provider
+
+    def analyze_image_url(self, image_url: str, tweet_text: str = "") -> Dict:
+        # 1. 优先使用本地模型引擎 (agy / codex)
+        provider = vision_dispatcher.get_provider(self.preferred_provider)
+        if provider.is_available():
+            res = provider.analyze_image(image_url, tweet_text=tweet_text)
+            if res and not res.get("error"):
+                return res
+
+        # 2. 若本地引擎失败或不可用，且配置了 GEMINI_API_KEY，降级使用官方 REST API
+        if self.api_key:
+            try:
+                r = requests.get(image_url, timeout=10)
+                if r.status_code == 200:
+                    return self.analyze_image_bytes(r.content, "image/jpeg", tweet_text)
+                return {"error": f"下载图片失败: HTTP {r.status_code}"}
+            except Exception as e:
+                return {"error": f"下载图片异常: {e}"}
+
+        return {"error": "本地视觉模型解析失败且未配置后备 GEMINI_API_KEY"}
 
     def analyze_image_bytes(self, image_bytes: bytes, mime_type: str = "image/jpeg", tweet_text: str = "") -> Dict:
         if not self.api_key:
             return {"error": "未配置 GEMINI_API_KEY"}
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={self.api_key}"
-        
         b64_data = base64.b64encode(image_bytes).decode("utf-8")
 
         prompt = f"""
@@ -65,12 +87,3 @@ class GeminiImageAnalyzer:
                 return {"error": f"API Error: {resp.status_code} - {resp.text}"}
         except Exception as e:
             return {"error": str(e)}
-
-    def analyze_image_url(self, image_url: str, tweet_text: str = "") -> Dict:
-        try:
-            r = requests.get(image_url, timeout=10)
-            if r.status_code == 200:
-                return self.analyze_image_bytes(r.content, "image/jpeg", tweet_text)
-            return {"error": f"下载图片失败: HTTP {r.status_code}"}
-        except Exception as e:
-            return {"error": f"下载图片异常: {e}"}
