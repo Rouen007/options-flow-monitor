@@ -9,7 +9,24 @@ if getattr(sys, 'frozen', False):
     import pytesseract
     pytesseract.pytesseract.tesseract_cmd = str(root / 'ocr' / 'tesseract')
 
-if '--smoke-test' in sys.argv:
+if '--gateway-smoke-test' in sys.argv:
+    # Exercise the frozen transport and system proxy without sending a token.
+    import asyncio
+    import json
+    import websockets
+    from discord_listener import DiscordGatewayClient
+
+    async def check_gateway():
+        async with websockets.connect(
+            DiscordGatewayClient.GATEWAY_URL, ping_interval=None,
+            open_timeout=15, close_timeout=3,
+        ) as ws:
+            hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
+            assert hello.get('op') == 10, 'Discord Gateway did not send Hello'
+            print('GATEWAY_OK: Discord Hello received through configured transport')
+
+    asyncio.run(check_gateway())
+elif '--smoke-test' in sys.argv:
     os.environ['QT_QPA_PLATFORM'] = 'offscreen'
     from PyQt6.QtWidgets import QApplication
     from PIL import Image

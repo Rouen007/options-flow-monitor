@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Dict, Optional, List
 import requests
 
-AGY_TASKS_PATH = "/Users/rouen/.local/share/agy-tasks/agy_tasks.py"
+AGY_TASKS_PATH = os.path.expanduser("~/.local/share/agy-tasks/agy_tasks.py")
 AGY_BIN_PATH = shutil.which("agy") or "/usr/local/bin/agy"
 CODEX_BIN_PATH = shutil.which("codex") or "/usr/local/bin/codex"
 DEFAULT_WORKSPACE_BASE = Path(os.path.expanduser("~/.local/state/discord-order-monitor/vision_tasks"))

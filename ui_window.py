@@ -7,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from order_utils import same_cross_source_order
 from datetime import datetime, timezone, timedelta, time as dt_time
 from zoneinfo import ZoneInfo
-from PyQt6.QtCore import Qt, QPoint, QRect, QRectF, pyqtSignal, QObject, QTimer, QPropertyAnimation
+from PyQt6.QtCore import Qt, QPoint, QRect, QRectF, pyqtSignal, QObject, QTimer, QPropertyAnimation, QEvent
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
     QScrollArea, QFrame, QPushButton, QLineEdit, QDialog, 
@@ -32,9 +33,6 @@ def get_asset_path(filename: str) -> str:
     p = os.path.join(base, "assets", filename)
     if os.path.exists(p):
         return p
-    p4 = f"/Users/rouen/.gemini/antigravity/scratch/discord_order_monitor/assets/{filename}"
-    if os.path.exists(p4):
-        return p4
     return ""
 
 try:
@@ -100,6 +98,8 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("大单监控配置")
         self.setFixedWidth(460)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Dialog)
+        self.setModal(True)
         self.config = config or {}
 
         # 深色现代风设置面板
@@ -288,8 +288,17 @@ class SettingsDialog(QDialog):
             "opacity": self.opacity_slider.value() / 100.0
         }
 
+    def center_on_screen(self):
+        screen = self.screen() or (self.parent().screen() if self.parent() else QApplication.primaryScreen())
+        if screen:
+            geo = screen.availableGeometry()
+            x = geo.center().x() - self.width() // 2
+            y = geo.center().y() - self.height() // 2
+            self.move(x, y)
+
     def showEvent(self, event):
         super().showEvent(event)
+        self.center_on_screen()
         if HAS_COCOA:
             def _apply():
                 try:
@@ -302,12 +311,14 @@ class SettingsDialog(QDialog):
                             NSWindowCollectionBehaviorFullScreenAuxiliary
                         )
                         ns_window.setCollectionBehavior_(behavior)
-                        ns_window.setLevel_(NSScreenSaverWindowLevel + 1)
+                        ns_window.setLevel_(NSScreenSaverWindowLevel + 10)
                         ns_window.setHidesOnDeactivate_(False)
                         ns_window.orderFrontRegardless()
+                        ns_window.makeKeyAndOrderFront_(None)
                 except Exception:
                     pass
-            QTimer.singleShot(50, _apply)
+            QTimer.singleShot(0, _apply)
+            QTimer.singleShot(40, _apply)
 
 
 
@@ -856,9 +867,7 @@ class ToastPopup(QWidget):
                             NSWindowCollectionBehaviorFullScreenAuxiliary
                         )
                         ns_window.setCollectionBehavior_(behavior)
-                        if hasattr(ns_window, 'setFloatingPanel_'):
-                            ns_window.setFloatingPanel_(True)
-                        ns_window.setLevel_(NSStatusWindowLevel + 3)
+                        ns_window.setLevel_(NSScreenSaverWindowLevel + 2)
                         ns_window.setHidesOnDeactivate_(False)
                         ns_window.orderFrontRegardless()
                 except Exception:
@@ -935,8 +944,9 @@ class FloatingWindow(QWidget):
         self._hover_timer.setInterval(80)
         self._hover_timer.timeout.connect(self.check_cursor_hover)
         self._hover_timer.start()
+        # 启动贴边状态与监控服务：启动时先完整展示 4 秒让用户看到监控就绪，随后若鼠标未在面板内再自动收起
         if not self._pinned:
-            QTimer.singleShot(0, self.collapse_panel)
+            QTimer.singleShot(4000, self._collapse_if_outside)
         self.start_monitoring()
 
         self.market_check_timer = QTimer(self)
@@ -1110,7 +1120,7 @@ class FloatingWindow(QWidget):
                 color: white;
             }
         """)
-        close_btn.clicked.connect(self.close)
+        close_btn.clicked.connect(self.quit_app)
 
         title_bar.addWidget(self.status_dot)
         title_bar.addWidget(self.title_lbl)
@@ -1352,7 +1362,13 @@ class FloatingWindow(QWidget):
         QTimer.singleShot(20, self.apply_macos_fullscreen_behavior)
 
     def expand_panel(self):
-        if not self._compact or self._dragging or self._closing:
+        if self._dragging:
+            return
+        self._closing = False
+        if not self._compact:
+            self.apply_macos_fullscreen_behavior()
+            self.activateWindow()
+            self.raise_()
             return
         geo = self.screen().availableGeometry()
         self._changing_geometry = True
@@ -1372,6 +1388,8 @@ class FloatingWindow(QWidget):
         self._expand_timer.stop()
         self._collapse_timer.stop()
         QTimer.singleShot(20, self.apply_macos_fullscreen_behavior)
+        self.activateWindow()
+        self.raise_()
         if getattr(self, '_active_toast', None):
             try:
                 self._active_toast.close()
@@ -1445,6 +1463,10 @@ class FloatingWindow(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._compact:
+                self.expand_panel()
+                event.accept()
+                return
             self._dragging = True
             self._expand_timer.stop()
             self.drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
@@ -1469,7 +1491,9 @@ class FloatingWindow(QWidget):
     def show_settings(self):
         self._settings_open = True
         self._collapse_timer.stop()
+        self._expand_timer.stop()
         dialog = SettingsDialog(self, self.config)
+        dialog.center_on_screen()
         if dialog.exec():
             new_cfg = dialog.get_data()
             theme_changed = new_cfg.get("theme") != self.theme
@@ -1830,6 +1854,26 @@ class FloatingWindow(QWidget):
         self.push_aggregated_order(parsed, time_str, author, source_badge="X", timestamp=timestamp)
         self.prune_retained_orders()
 
+    def quit_app(self):
+        self._closing = True
+        if getattr(self, '_active_toast', None):
+            try:
+                self._active_toast.close()
+            except Exception:
+                pass
+            self._active_toast = None
+        if self.dc_client:
+            self.dc_client.stop()
+        if self.twitter_client:
+            self.twitter_client.stop()
+        self._workers.shutdown(wait=False, cancel_futures=True)
+        self._history_workers.shutdown(wait=False, cancel_futures=True)
+        self.close()
+        app = QApplication.instance()
+        if app:
+            app.quit()
+        sys.exit(0)
+
     def closeEvent(self, event):
         self._closing = True
         if getattr(self, '_active_toast', None):
@@ -1844,9 +1888,13 @@ class FloatingWindow(QWidget):
             self.twitter_client.stop()
         self._workers.shutdown(wait=False, cancel_futures=True)
         self._history_workers.shutdown(wait=False, cancel_futures=True)
-        super().closeEvent(event)
+        event.accept()
+        app = QApplication.instance()
+        if app:
+            app.quit()
 
 
+ORDER_IPC_SERVER_NAME = "discord_order_monitor_ipc"
 
 def main():
     if HAS_COCOA:
@@ -1855,11 +1903,79 @@ def main():
             NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
         except Exception:
             pass
+
     app = QApplication(sys.argv)
-    app.setApplicationName("全景期权大单监控")
+    app.setApplicationName("OptionsFlowMonitor")
+    app.setQuitOnLastWindowClosed(True)
+
+    # 1. 单实例检查：尝试连接正在运行的实例
+    socket = QLocalSocket()
+    socket.connectToServer(ORDER_IPC_SERVER_NAME)
+    if socket.waitForConnected(400):
+        socket.write(b"EXPAND\n")
+        socket.waitForBytesWritten(800)
+        socket.disconnectFromServer()
+        # 已有实例在运行，并已通知其展开，当前二次启动进程直接退出
+        sys.exit(0)
+
+    # 2. 主实例创建本地 IPC 服务
+    server = QLocalServer()
+    server.removeServer(ORDER_IPC_SERVER_NAME)
+    server.listen(ORDER_IPC_SERVER_NAME)
+    app.aboutToQuit.connect(lambda: server.removeServer(ORDER_IPC_SERVER_NAME))
+
     window = FloatingWindow()
     window.show()
     QTimer.singleShot(100, window.apply_macos_fullscreen_behavior)
+
+    def handle_ipc_connection():
+        client = server.nextPendingConnection()
+        if client:
+            if client.waitForReadyRead(400):
+                _ = bytes(client.readAll())
+            client.disconnectFromServer()
+            if window._closing or not window.isVisible():
+                window._closing = False
+                window.show()
+                window.start_monitoring()
+            window.expand_panel()
+            window.apply_macos_fullscreen_behavior()
+
+    server.newConnection.connect(handle_ipc_connection)
+
+    # 3. macOS 原生 Delegate 捕获 Dock/Finder 重复打开事件 (applicationShouldHandleReopen)
+    if HAS_COCOA:
+        try:
+            from Cocoa import NSObject, NSApplication
+            class OrderReopenDelegate(NSObject):
+                def applicationShouldHandleReopen_hasVisibleWindows_(self, ns_app, flag):
+                    if window._closing or not window.isVisible():
+                        window._closing = False
+                        window.show()
+                        window.start_monitoring()
+                    window.expand_panel()
+                    window.apply_macos_fullscreen_behavior()
+                    return True
+            reopen_delegate = OrderReopenDelegate.alloc().init()
+            NSApplication.sharedApplication().setDelegate_(reopen_delegate)
+        except Exception:
+            pass
+
+    # 4. 全局事件过滤器捕获 ApplicationActivate
+    class ActivationFilter(QObject):
+        def eventFilter(self, obj, event):
+            if event.type() in (QEvent.Type.ApplicationActivate, QEvent.Type.FileOpen):
+                if window._closing or not window.isVisible():
+                    window._closing = False
+                    window.show()
+                    window.start_monitoring()
+                window.expand_panel()
+                window.apply_macos_fullscreen_behavior()
+            return super().eventFilter(obj, event)
+
+    activation_filter = ActivationFilter()
+    app.installEventFilter(activation_filter)
+
     sys.exit(app.exec())
 
 

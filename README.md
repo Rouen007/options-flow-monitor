@@ -110,3 +110,9 @@ Twitter 自动轮询已停用。启用“仅交易时段监控”时，Discord �
 运行 `./build_app.sh` 生成 `dist/OptionsFlowMonitor.app`。构建环境需安装 PyInstaller，脚本使用本机 `/usr/local` 下的 Tesseract 和英文模型。成品包含 Python、Qt、OCR 引擎和英文模型，不依赖原始源码目录；当前为 Intel x86_64 构建，Apple 芯片通过 Rosetta 运行。沿用用户主目录的配置文件，凭据不打进应用。应用采用本地临时签名，未做 Apple 公证。
 
 离线检查：`dist/OptionsFlowMonitor.app/Contents/MacOS/OptionsFlowMonitor --smoke-test`，不连接账号、不写用户配置。
+
+若窗口能打开、历史大单能加载，但实时连接失败：启用系统 SOCKS 代理时，
+WebSocket 还需要 `python-socks`。打包必须包含其子模块（构建脚本已加入），
+否则成品会报 `connecting through a SOCKS proxy requires python-socks`。
+可运行成品的 `--gateway-smoke-test` 验证系统代理下的 Discord Hello；
+该检查不发送 Token、不鉴权、不读取频道消息。

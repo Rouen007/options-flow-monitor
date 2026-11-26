@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import subprocess
 import threading
@@ -8,7 +9,7 @@ from gemini_analyzer import GeminiImageAnalyzer
 from ocr_engine import fetch_and_parse_image
 from market_timer import is_market_monitoring_time
 
-OPENCLI_PATH = shutil.which("opencli") or "/Users/rouen/.npm-global/bin/opencli"
+OPENCLI_PATH = shutil.which("opencli") or os.path.expanduser("~/.npm-global/bin/opencli")
 
 class TwitterFlowgodMonitor:
     def __init__(self, gemini_api_key: str = "", on_tweet_callback: Callable[[Dict], None] = None, on_status_callback: Optional[Callable[[str], None]] = None, check_interval_sec: int = 60, force_monitor: bool = False, enable_image_ocr: bool = True, preferred_provider: str = "agy"):
